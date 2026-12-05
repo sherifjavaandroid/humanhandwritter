@@ -136,12 +136,23 @@ def area_boxes(area, W, H):
 
 
 def section_geometry(ys, x_start, x_end, skip, tail, box):
-    """One area of a photo to write in: its rule positions for every image column (K, W) and what it offers."""
-    mid = int(min(ys.shape[1] - 1, max(0, (x_start + x_end) / 2)))
+    """One area of a photo to write in: its rule positions for every image column (K, W) and what it offers.
+    The lines are first checked against each other (paper.smooth_rules); gaps is the smooth line spacing that sets
+    the letter size, and ucum[k, x] is how far along line k (in page pixels) column x is, from x_start."""
+    from paper import smooth_rules
+    ys, gaps = smooth_rules(ys, x_start, x_end)
+    K, W = ys.shape
+    mid = int(min(W - 1, max(0, (x_start + x_end) / 2)))
     spacing = np.maximum(np.diff(ys[:, mid]), 4.0)                                      # (K-1,)
-    scale = float(np.median(spacing)) / LINE_GAP                                        # photo px per page px
-    return dict(ys=ys, spacing=spacing, scale=scale, x_start=float(x_start), skip=skip, box=box,
-                pw=int(min(PW, (x_end - x_start) / scale)), capacity=max(1, min(CAPACITY, ys.shape[0] - skip - tail)))
+    scale = float(np.median(gaps[:, mid])) / LINE_GAP                                   # photo px per page px
+    ucum = np.cumsum(LINE_GAP / gaps, axis=1)
+    xs0 = int(min(W - 1, max(0, x_start)))
+    ucum -= ucum[:, xs0:xs0 + 1]
+    xe = int(min(W - 1, max(0, x_end)))
+    rows = slice(skip, max(skip + 1, K - tail))
+    pw = int(min(PW, float(ucum[rows, xe].min())))
+    return dict(ys=ys, gaps=gaps, ucum=ucum.astype(np.float32), spacing=spacing, scale=scale, x_start=float(x_start),
+                skip=skip, box=box, pw=pw, capacity=max(1, min(CAPACITY, K - skip - tail)))
 
 
 def builtin_sections(p):
@@ -1018,6 +1029,7 @@ class Handwriter:
         """Ink alpha from page pixels onto the photo, inside the area's box (a little taller, for letters that
         rise above the first line or hang below the last)."""
         ys, spacing, skip = sec["ys"], sec["spacing"], sec["skip"]
+        gaps, ucum = sec["gaps"], sec["ucum"]
         K = ys.shape[0]
         gap = float(np.median(spacing))
         bx0, by0, bx1, by1 = sec["box"]
@@ -1033,10 +1045,13 @@ class Handwriter:
             v[top] = (yy[top] - col[0]) / max(1.0, col[1] - col[0])
             v[bot] = K - 1 + (yy[bot] - col[-1]) / max(1.0, col[-1] - col[-2])
             V[:, j] = v
-        row_scale = np.interp(V, np.arange(K - 1) + 0.5, spacing / LINE_GAP)
-        X = np.arange(x0, x1, dtype=np.float32)[None, :]
-        U = (X - sec["x_start"]) / row_scale
-        PY = LINE0 + LINE_GAP * (V - skip + FIRST_ROW)
+        # every pixel belongs to the ruled line its letters sit on (from 0.7 of a gap above the line to 0.3 below):
+        # its height above that line, at the smooth letter scale, gives the page y, so each text line sits exactly
+        # on its own ruled line and keeps the same letter shape even where two lines run closer or further apart
+        a = np.clip(np.ceil(V - 0.3), 0, K - 1).astype(np.int32)
+        cols = np.arange(x0, x1)[None, :].repeat(y1 - y0, axis=0)
+        U = ucum[a, cols]
+        PY = LINE0 + LINE_GAP * (a - skip + FIRST_ROW) + (yy[:, None] - ys[a, cols]) * LINE_GAP / gaps[a, cols]
         out = np.zeros((H, W), np.float32)
         out[y0:y1, x0:x1] = sample_bilinear(alpha, U, PY)
         return out

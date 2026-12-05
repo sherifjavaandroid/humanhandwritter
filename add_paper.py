@@ -11,7 +11,7 @@ app and the online page read. Use --debug to also save a picture with the lines 
 import os, re, sys, json, argparse
 import numpy as np
 from PIL import Image, ImageOps, ImageDraw
-from paper import detect_rules, rules_over, guess_rotation, turn
+from paper import detect_rules, rules_over, smooth_rules, guess_rotation, turn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAPER_DIR = os.path.join(HERE, "web", "papers")
@@ -38,7 +38,7 @@ def main():
     W, H = img.size
     gray = np.asarray(img.convert("L"))
     rules, x_start, x_end, gap = detect_rules(gray)
-    ys = rules_over(rules, W)
+    ys, gaps = smooth_rules(rules_over(rules, W), x_start, x_end)
     if len(rules) < 8:
         sys.exit(f"only {len(rules)} ruled lines were found; is the page lit evenly and in focus?")
 
@@ -49,7 +49,8 @@ def main():
     sx = [round(x) for x in np.linspace(0, W - 1, 13)]
     entry = dict(id=pid, name=a.name, file=pid + ".jpg", width=W, height=H, x_start=round(x_start, 1),
                  x_end=round(x_end, 1), skip=a.skip, sample_x=sx,
-                 rules=[[round(float(r[x]), 1) for x in sx] for r in ys])
+                 rules=[[round(float(r[x]), 1) for x in sx] for r in ys],
+                 gaps=[[round(float(r[x]), 2) for x in sx] for r in gaps])
     jpath = os.path.join(PAPER_DIR, "papers.json")
     papers = []
     if os.path.exists(jpath):

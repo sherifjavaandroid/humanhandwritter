@@ -133,6 +133,47 @@ def detect_rules(gray, box=None):
     return [(r["c"], bx0, by0) for r in clean], x_start, x_end, gap
 
 
+def _basis(xn, kn, dx, dk):
+    return np.stack([xn ** i * kn ** j for i in range(dx + 1) for j in range(dk + 1)], axis=-1)
+
+
+def smooth_rules(ys, x_start, x_end):
+    """Check the ruled lines against each other. ys is (K, W): every line's y at every column.
+
+    One smooth surface y(x, k) is fitted through all the lines (perspective and a gently curled page are smooth),
+    and a line that strays from it by more than a fifth of the spacing anywhere along the writing (a line followed
+    onto a shadow edge, or bent by its fit past where it was seen) is replaced by the surface. Returns
+    (ys, gaps): the checked lines, and gaps (K, W), the smooth line spacing at every line and column. The writing
+    takes its letter size from gaps, so one tight or wide gap between two lines does not squash the letters."""
+    K, W = ys.shape
+    if K < 2:
+        return ys, np.full_like(ys, 40.0)
+    a, b = max(0.0, float(x_start)), min(W - 1.0, float(x_end))
+    xs = np.linspace(a, b, 25).astype(int)
+    dk = min(3, K - 2) if K >= 4 else 1
+    xn = lambda x: (np.asarray(x, np.float64) - W / 2) / W
+    kn = lambda k: (np.asarray(k, np.float64) - K / 2) / K
+    XN, KN = np.meshgrid(xn(xs), kn(np.arange(K)))
+    A = _basis(XN, KN, 2, dk)                                   # (K, n, terms)
+    Y = ys[:, xs].astype(np.float64)
+    gap = float(np.median(np.diff(Y, axis=0)))
+    good = np.ones(K, bool)
+    for _ in range(5):
+        c, *_ = np.linalg.lstsq(A[good].reshape(-1, A.shape[-1]), Y[good].ravel(), rcond=None)
+        err = np.abs(A @ c - Y).max(axis=1)
+        new = err < max(3.0, 0.2 * gap)
+        if new.sum() < max(3, A.shape[-1] // K + 2) or (new == good).all():
+            break
+        good = new
+    allx = xn(np.arange(W))
+    model = lambda k: _basis(allx, np.full(W, kn(k)), 2, dk) @ c
+    out = ys.astype(np.float32).copy()
+    for k in np.where(~good)[0]:
+        out[k] = model(k)
+    gaps = np.array([model(k + 0.5) - model(k - 0.5) for k in range(K)], np.float32)
+    return out, np.maximum(gaps, 4.0)
+
+
 def rules_over(rules, width):
     """(K, width) array: every rule's y at every image column."""
     xs = np.arange(width, dtype=np.float32)
