@@ -5,7 +5,7 @@ Turns typed notes into photos of a spiral notebook with the notes written out in
 ## Online version
 
 `web/handwriting_studio.html` is a browser-only port of the renderer (canvas, no server). It is published at
-https://claude.ai/artifact/YBgoAjzsesjLsEVi6jPEm3 and can be shared from that page's Share menu. Everything runs on the
+https://claude.ai/artifact/EpHCVnfukVHs6tMQJPwDqi and can be shared from that page's Share menu. Everything runs on the
 viewer's own device, so it needs no hosting.
 
 ## Run the web app
