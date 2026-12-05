@@ -98,7 +98,7 @@ checking before generating. The local/server page reads with Tesseract.js on the
 | Pages | The text is spread evenly over this many pages, breaking only between answers. 0 means as many pages as the text needs, each filled to the last line. |
 | Fill the pages | On by default. The letters grow or shrink (and, if needed, the spacing between answers changes) so the requested pages come out full instead of leaving empty space at the bottom. `--no-fit` on the command line turns it off. |
 | Hand (seed) | Any number. Same seed gives the same handwriting again, a different seed gives a different hand. |
-| Messiness | 0 is neat, 1 is very messy. 0.7 matches a quick student hand. |
+| Messiness | 0 is neat, 1 is a quick, loose hand. The default 0.45 stays easy to read; letters never collide whatever the setting. |
 | Letter size / width | Height of capitals relative to the line spacing, and how squeezed the letters are. |
 | Ink colour | Any colour. Blue ballpoint, black, dark blue and red are one click away. |
 | Handwriting style | Kalam (closest to the sample), Patrick Hand, Indie Flower, Handlee, Homemade Apple (cursive), plus the Windows fonts Ink Free and Segoe Print. Drop more `.ttf` files in `fonts/` and add them to `FONT_CHOICES` in `handwriting.py`. |

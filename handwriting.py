@@ -53,7 +53,7 @@ ARABIC_FONT_CHOICES = {
     "scheherazade": ("Scheherazade New - clear naskh", ["ScheherazadeNew-Regular.ttf"], True, 0.0),
 }
 
-DEFAULTS = dict(text="hey how r u", pages=1, gap=0, seed=7, mess=0.7, font="kalam", arabic_font="arslan",
+DEFAULTS = dict(text="hey how r u", pages=1, gap=0, seed=7, mess=0.45, font="kalam", arabic_font="arslan",
                 size=0.54, narrow=0.88, crop="auto", tidy=True, ink="#1e349e", fit=True, dir="auto", paper="drawn")
 SIZE_MIN, SIZE_MAX = 0.40, 0.74
 
@@ -393,8 +393,8 @@ class Handwriter:
             self.ar_ratio = (self.cap100 * 2.7) / max(1, b - t)
         self.size_user = float(o["size"])
         self._set_size(self.size_user)
-        self.font_w = [0.62, 0.38] if len(self.font_files) == 2 else None
-        self.base_slant = self.R.uniform(0.04, 0.14)
+        self.base_slant = self.R.uniform(0.04, 0.11)
+        self.pen_weight = self.R.uniform(0.46, 0.50)     # one pen for the whole text: same stroke width throughout
         self.max_pen = 0.0
         self.min_pen = PW
         self.pages = None
@@ -492,14 +492,22 @@ class Handwriter:
         alpha[Y0:Y1, X0:X1] = reg + gg - reg * gg
 
     def _pick_font(self):
-        if self.font_w:
-            return 0 if self.R.random() < self.font_w[0] else 1
-        return self.R.randrange(len(self.fonts_base))
+        # one weight of the font for the whole text: switching between Regular and Light word by word made
+        # some words look heavy and others washed out
+        return 0
 
     def _advance(self, prev, ch, fnt):
         if prev is None:
             return fnt.getlength(ch) * self.narrow
         return (fnt.getlength(prev + ch) - fnt.getlength(prev)) * self.narrow
+
+    TRACKING = 1.04      # letters sit a little apart, as in a quick but tidy hand
+
+    def _step(self, prev, ch, fnt, sx):
+        """How far the pen moves after a letter: the letter's own width at the size it was drawn (a stretched
+        letter takes more room, so neighbours never collide), slightly tracked out, with only a hair of jitter."""
+        jitter = max(-0.6, min(0.6, self.R.gauss(0, 0.4 * self.mess)))
+        return self._advance(prev, ch, fnt) * sx * self.TRACKING * self.R.uniform(0.99, 1.02) + jitter
 
     def _measure(self, word):
         if is_arabic(word):
@@ -507,17 +515,19 @@ class Handwriter:
             widest = max(self._ar_len(word, f) for f in (self.ar_base or [self.fonts_base[0]]))
             pen_w = len(split_strokes(word)) * self.ar_thicken * self.font_size * self.ar_ratio
             return (widest * 1.07 + pen_w) * self.narrow * 1.04
-        return self.fonts_base[0].getlength(word) * self.narrow * 1.04
+        return self.fonts_base[0].getlength(word) * self.narrow * self.TRACKING * 1.01
 
     def _glyph_params(self, word_w, big=False):
+        """Per-letter variation: small enough that every letter stays easy to read."""
         R, M = self.R, self.mess
+        jit = lambda sd, lim: max(-lim, min(lim, R.gauss(0, sd)))
         return dict(font=self._pick_font(),
-                    shear=self.base_slant + R.gauss(0, 0.045 * M),
-                    rot=R.gauss(0, 2.2 * (0.35 + M)),
-                    sx=max(0.8, R.gauss(1.0, 0.045 * (0.5 + M))) * (1.12 if big else 1),
-                    sy=max(0.8, R.gauss(1.0, 0.05 * (0.5 + M))) * (1.12 if big else 1),
-                    weight=min(0.6, max(0.3, word_w + R.gauss(0, 0.02))),
-                    warp=0.7 + 1.7 * M,
+                    shear=self.base_slant + jit(0.02 * M, 0.05),
+                    rot=jit(1.0 * (0.25 + M), 3.0),
+                    sx=1.0 + jit(0.02 * (0.5 + M), 0.06),
+                    sy=1.0 + jit(0.025 * (0.5 + M), 0.07),
+                    weight=min(0.56, max(0.40, word_w + R.gauss(0, 0.006))),
+                    warp=0.4 + 0.9 * M,
                     seed=R.randrange(10 ** 6))
 
     def _write_line(self, ink, words, start_x, text_x, row, label=None, line_dir="ltr"):
@@ -525,7 +535,7 @@ class Handwriter:
         right-aligned: start_x and text_x are then distances from the right edge."""
         R, MESS = self.R, self.mess
         baseline = RULES[row] - R.uniform(1, 4)
-        slope = R.gauss(0, 0.0045 * (0.3 + MESS))
+        slope = R.gauss(0, 0.003 * (0.3 + MESS))
         line_drift = smooth_noise(1, PW, 260, 2, R.randrange(10 ** 6))[0]
         rtl_page = self.page_dir == "rtl"
         vis = visual_order(words, line_dir)
@@ -538,9 +548,9 @@ class Handwriter:
         pieces = []           # (x offset from line start, baseline offset, mask) collected then stamped
         pen = 0.0
         for word, arabic in plan:
-            word_dy = R.gauss(0, 1.8 * (0.3 + MESS))
-            word_int = R.uniform(0.80, 1.0)
-            word_w = R.uniform(0.42, 0.54)
+            word_dy = R.gauss(0, 0.9 * (0.2 + MESS))
+            word_int = R.uniform(0.93, 1.0)
+            word_w = self.pen_weight + R.gauss(0, 0.006)
             fi_word = self._pick_font()
             if arabic:
                 # the word is written stroke by stroke, the pen lifting at the letters that do not join;
@@ -553,9 +563,9 @@ class Handwriter:
                     p = self._glyph_params(0.58 if self.ar_thicken else word_w - 0.05, big=False)   # thinner body, ballpoint line on top
                     p["font"] = (fi_word if R.random() < 0.85 else self._pick_font()) % n_ar
                     p["rot"] *= 1.1
-                    p["shear"] = p["shear"] * 0.3 + R.gauss(0, 0.05 * MESS)
-                    p["sx"] = max(0.8, R.gauss(1.05, 0.10 * (0.5 + MESS)))   # strokes stretch sideways, like a drawn-out connection
-                    p["sy"] = max(0.8, R.gauss(1.0, 0.08 * (0.5 + MESS)))
+                    p["shear"] = p["shear"] * 0.3 + R.gauss(0, 0.025 * MESS)
+                    p["sx"] = max(0.9, R.gauss(1.04, 0.05 * (0.5 + MESS)))   # strokes stretch sideways, like a drawn-out connection
+                    p["sy"] = max(0.9, R.gauss(1.0, 0.04 * (0.5 + MESS)))
                     p["warp"] *= 1.1
                     p["warp_scale"] = 0.18                                    # wobble at letter scale, not word scale
                     p["pen"] = pen_press * R.uniform(0.9, 1.1)
@@ -563,13 +573,13 @@ class Handwriter:
                     ar_fnt = self.ar_base[p["font"]] if self.ar_base else self.fonts_base[0]
                     pen_w = self.ar_thicken * self.font_size * self.ar_ratio * p["pen"]   # the ballpoint line widens every stroke a little
                     w = (self._ar_len(seg, ar_fnt) * p["sx"] + pen_w) * self.narrow * R.uniform(0.97, 1.04)
-                    strokes.append((g, w, R.gauss(0, 2.0 * (0.3 + MESS)), word_int * R.uniform(0.85, 1.0)))
+                    strokes.append((g, w, R.gauss(0, 1.0 * (0.2 + MESS)), word_int * R.uniform(0.94, 1.0)))
                 word_width = sum(w for _, w, _, _ in strokes)
                 x_right = pen + word_width                                    # strokes run right to left inside the word
                 for g, w, sdy, inten in strokes:
                     x_left = x_right - w
                     if g is not None:
-                        dy = word_dy + sdy + x_left * slope + (line_drift[min(max(int(x_left), 0), PW - 1)] - 0.5) * 3.0
+                        dy = word_dy + sdy + x_left * slope + (line_drift[min(max(int(x_left), 0), PW - 1)] - 0.5) * 2.0
                         pieces.append((x_left, dy, g, inten))
                     x_right = x_left + R.gauss(0, 1.5 * MESS)                 # strokes nearly touch, sometimes overlap
                 pen += word_width
@@ -580,16 +590,16 @@ class Handwriter:
                 for ch in word:
                     fi = fi_word if R.random() < 0.92 else self._pick_font()
                     fnt = self.fonts_base[fi]
-                    p = self._glyph_params(word_w, big=R.random() < 0.05 * MESS)
+                    p = self._glyph_params(word_w)
                     p["font"] = fi
                     g = self._render_glyph(ch, p)
-                    dy = (word_dy + R.gauss(0, 1.5 * (0.3 + MESS)) + pen * slope
-                          + (line_drift[min(max(int(pen), 0), PW - 1)] - 0.5) * 3.0)
+                    dy = (word_dy + R.gauss(0, 0.6 * (0.2 + MESS)) + pen * slope
+                          + (line_drift[min(max(int(pen), 0), PW - 1)] - 0.5) * 2.0)
                     if g is not None:
-                        pieces.append((pen, dy, g, word_int * R.uniform(0.82, 1.0)))
-                    pen += self._advance(prev, ch, fnt) * R.uniform(0.95, 1.07) + R.gauss(0, 1.2 * MESS)
+                        pieces.append((pen, dy, g, word_int * R.uniform(0.95, 1.0)))
+                    pen += self._step(prev, ch, fnt, p["sx"])
                     prev = ch
-            pen += fnt.getlength(" ") * self.narrow * R.uniform(0.95, 1.35)
+            pen += fnt.getlength(" ") * self.narrow * R.uniform(1.0, 1.2)
         width = pen
         # the label sits at the margin; the text starts at text_x (both measured from the binding side)
         if rtl_page:
@@ -605,19 +615,19 @@ class Handwriter:
             lp = []
             prev = None
             fi_word = self._pick_font()
-            word_w = R.uniform(0.42, 0.54)
-            word_dy = R.gauss(0, 1.8 * (0.3 + MESS))
+            word_w = self.pen_weight + R.gauss(0, 0.006)
+            word_dy = R.gauss(0, 0.9 * (0.2 + MESS))
             for ch in label:
                 p = self._glyph_params(word_w)
                 p["font"] = fi_word
                 g = self._render_glyph(ch, p)
                 if g is not None:
-                    lp.append((lw, word_dy + R.gauss(0, 1.5 * (0.3 + MESS)), g))
-                lw += self._advance(prev, ch, self.fonts_base[fi_word]) * R.uniform(0.95, 1.07)
+                    lp.append((lw, word_dy + R.gauss(0, 0.6 * (0.2 + MESS)), g))
+                lw += self._step(prev, ch, self.fonts_base[fi_word], p["sx"])
                 prev = ch
             lx = (self.pw - start_x - lw) if rtl_page else start_x
             for off, dy, (mask, ox, oy) in lp:
-                self._stamp(ink, mask, lx + off - ox, baseline + dy - oy, R.uniform(0.85, 1.0))
+                self._stamp(ink, mask, lx + off - ox, baseline + dy - oy, R.uniform(0.95, 1.0))
             self.max_pen = max(self.max_pen, lx + lw)
             self.min_pen = min(self.min_pen, lx)
 
@@ -842,8 +852,8 @@ class Handwriter:
             report(0.05 + 0.7 * (i + 1) / n, f"writing line {i + 1} of {len(rows)}")
         last_row = row
 
-        pressure = 0.62 + 0.38 * smooth_noise(PH, PW, 26, 3, ps + 50)
-        streak = 0.86 + 0.14 * smooth_noise(PH, PW, 3, 2, ps + 51)
+        pressure = 0.86 + 0.14 * smooth_noise(PH, PW, 26, 3, ps + 50)
+        streak = 0.94 + 0.06 * smooth_noise(PH, PW, 3, 2, ps + 51)
         alpha = np.clip(ink * pressure * streak, 0, 1)
         alpha = np.asarray(Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.45)), np.float32) / 255
         alpha = np.clip(alpha * 1.12, 0, 1)
@@ -855,10 +865,10 @@ class Handwriter:
         alpha = np.clip(alpha + np.asarray(spk, np.float32) / 255 * 0.7, 0, 1)
 
         pool = smooth_noise(PH, PW, 60, 2, ps + 52)
-        ink_col = np.clip(self.ink_rgb[None, None, :] * (0.78 + 0.4 * pool[..., None]), 0, 1)
+        ink_col = np.clip(self.ink_rgb[None, None, :] * (0.9 + 0.18 * pool[..., None]), 0, 1)
         sheet = page * (1 - alpha[..., None] * (1 - ink_col))
         sheet += 0.04 * (np.roll(alpha, 1, axis=0) - alpha)[..., None]
-        d = displacement(PH, PW, 3.5, 520, ps + 60)
+        d = displacement(PH, PW, 2.0, 520, ps + 60)
         sheet = np.stack([warp_with(sheet[..., c], d) for c in range(3)], axis=-1)
         sheet_img = Image.fromarray((np.clip(sheet, 0, 1) * 255).astype(np.uint8))
         report(0.82, "ink dried")
@@ -901,7 +911,7 @@ class Handwriter:
 
         # ---- camera
         angle = math.radians(R.uniform(-1.6, -0.6)) * (-1 if rtl else 1)
-        key = R.uniform(0.008, 0.02)
+        key = R.uniform(0.005, 0.012)
         cx, cy = SW / 2, SH / 2
 
         def cam(x, y):
@@ -921,7 +931,7 @@ class Handwriter:
         arr *= np.array([1.0, 0.99, 0.965], np.float32)
         arr = (arr - 0.5) * 1.06 + 0.5
         arr += np.random.default_rng(ps + 80).standard_normal(arr.shape).astype(np.float32) * 0.013
-        photo = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.55))
+        photo = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.35))
         if self.crop == "auto" and len(self.pages or [rows]) == 1 and last_row < 14:
             bottom = int(min(H, max(520, (last_row + 3) * LINE_GAP)))
             if rtl:
@@ -944,8 +954,8 @@ class Handwriter:
             if ln is not None:
                 self._write_line(ink, ln["words"], ln["start_x"], ln["text_x"], row, ln["label"], ln.get("dir", "ltr"))
             row += 1
-        pressure = 0.62 + 0.38 * smooth_noise(PH, PW, 26, 3, ps + 50)
-        streak = 0.86 + 0.14 * smooth_noise(PH, PW, 3, 2, ps + 51)
+        pressure = 0.86 + 0.14 * smooth_noise(PH, PW, 26, 3, ps + 50)
+        streak = 0.94 + 0.06 * smooth_noise(PH, PW, 3, 2, ps + 51)
         alpha = np.clip(ink * pressure * streak, 0, 1)
         alpha = np.asarray(Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.45)), np.float32) / 255
         alpha = np.clip(alpha * 1.12, 0, 1)
@@ -980,10 +990,10 @@ class Handwriter:
             last = (sec, last_row)
             report(0.1 + 0.7 * (n_sec + 1) / len(order), "ink dried")
             A = np.maximum(A, self._warp_to_photo(alpha, sec, W, H))
-        a = np.asarray(Image.fromarray((np.clip(A, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.4)),
+        a = np.asarray(Image.fromarray((np.clip(A, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.3)),
                        np.float32) / 255
         pool = smooth_noise(H, W, 60, 2, ps + 52)
-        ink_col = np.clip(self.ink_rgb[None, None, :] * (0.78 + 0.4 * pool[..., None]), 0, 1)
+        ink_col = np.clip(self.ink_rgb[None, None, :] * (0.9 + 0.18 * pool[..., None]), 0, 1)
         photo = np.asarray(img, np.float32) / 255
         out = photo * (1 - a[..., None] * (1 - ink_col))
         out += np.random.default_rng(ps + 80).standard_normal(out.shape).astype(np.float32) * 0.008 * a[..., None]

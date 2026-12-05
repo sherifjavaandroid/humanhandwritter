@@ -189,7 +189,7 @@
       <div class="row">
         <div>
           <label for="mess">Messiness <span class="val" id="messv"></span></label>
-          <input id="mess" type="range" min="0" max="1" step="0.05" value="0.7">
+          <input id="mess" type="range" min="0" max="1" step="0.05" value="0.45">
         </div>
         <div>
           <label for="size">Letter size <span class="val" id="sizev"></span></label>
@@ -417,7 +417,8 @@ class Handwriter {
     this.actx = a;
     this.gc = mk(10, 10); this.gctx = this.gc.getContext("2d"); this.tc = mk(10, 10); this.tctx = this.tc.getContext("2d");
     this.setSize(this.sizeUser);
-    this.baseSlant = this.R.uniform(0.04, 0.14);
+    this.baseSlant = this.R.uniform(0.04, 0.11);
+    this.penBold = this.R.uniform(0.15, 0.3);   // one pen for the whole text: the same stroke width throughout
     this.maxPen = 0; this.minPen = PW; this.warnings = []; this.items = []; this.pageDir = "ltr";
     // the sheet: drawn here, or a photo of a real empty page
     this.paper = PAPERS.find(p => p.id === o.paper) || null;
@@ -438,10 +439,13 @@ class Handwriter {
   measureAr(w, weight) { this.actx.font = `${weight} ${this.arFs}px "${this.arFont.name}"`; return this.actx.measureText(w).width; }
   measure(w) {   // Arabic words come out wider than the font says: stretched strokes plus the ballpoint line
     if (isArabic(w)) return (this.measureAr(w, Math.max(...this.arFont.weights)) * 1.07 + splitStrokes(w).length * this.arFont.thicken * this.arFs) * this.narrow * 1.04;
-    return this.mctx.measureText(w).width * this.narrow * 1.04;
+    return this.mctx.measureText(w).width * this.narrow * 1.04 * 1.01;
   }
   advance(prev, ch) { return (prev == null ? this.mctx.measureText(ch).width : this.mctx.measureText(prev + ch).width - this.mctx.measureText(prev).width) * this.narrow; }
-  pickWeight() { const w = this.font.weights; return w.length === 2 ? (this.R.next() < 0.62 ? w[0] : w[1]) : w[0]; }
+  pickWeight() { return this.font.weights[0]; }   // one weight for the whole text: switching made some words heavy, others washed out
+  step(prev, ch, sx) {   // the letter's own width at the size it was drawn, tracked out a little, with only a hair of jitter
+    const R = this.R; return this.advance(prev, ch) * sx * 1.04 * R.uniform(0.99, 1.02) + Math.max(-0.6, Math.min(0.6, R.gauss(0, 0.4 * this.mess)));
+  }
 
   layout() {
     const rawText = String(this.o.text).replace(/\r\n/g, "\n").replace(/\n+$/, ""), raw = rawText.split("\n");
@@ -571,32 +575,32 @@ class Handwriter {
     }
     ink.globalAlpha = 1;
   }
-  glyphParams(weight, wordBold, big) {
-    const R = this.R, M = this.mess;
-    return { weight, bold: Math.max(0, wordBold + R.gauss(0, 0.1)),
-      shear: this.baseSlant + R.gauss(0, 0.045 * M), rot: R.gauss(0, 2.2 * (0.35 + M)) * Math.PI / 180,
-      sx: Math.max(0.8, R.gauss(1, 0.045 * (0.5 + M))) * (big ? 1.12 : 1), sy: Math.max(0.8, R.gauss(1, 0.05 * (0.5 + M))) * (big ? 1.12 : 1),
-      warp: 0.7 + 1.7 * M, intensity: 1 };
+  glyphParams(weight, wordBold) {   // per-letter variation, small enough that every letter stays easy to read
+    const R = this.R, M = this.mess, jit = (sd, lim) => Math.max(-lim, Math.min(lim, R.gauss(0, sd)));
+    return { weight, bold: Math.max(0, wordBold + R.gauss(0, 0.02)),
+      shear: this.baseSlant + jit(0.02 * M, 0.05), rot: jit(1.0 * (0.25 + M), 3.0) * Math.PI / 180,
+      sx: 1 + jit(0.02 * (0.5 + M), 0.06), sy: 1 + jit(0.025 * (0.5 + M), 0.07),
+      warp: 0.4 + 0.9 * M, intensity: 1 };
   }
   writeLine(ink, words, startX, textX, row, label, lineDir) {
     // On an Arabic page the line is right-aligned: startX and textX are then distances from the right edge.
-    const R = this.R, M = this.mess, baseline = RULES[row] - R.uniform(1, 4), slope = R.gauss(0, 0.0045 * (0.3 + M)), drift = noise1d(PW, 260, R);
+    const R = this.R, M = this.mess, baseline = RULES[row] - R.uniform(1, 4), slope = R.gauss(0, 0.003 * (0.3 + M)), drift = noise1d(PW, 260, R);
     const spaceW = this.mctx.measureText(" ").width * this.narrow, rtlPage = this.pageDir === "rtl";
     const pieces = []; let pen = 0;
     for (const word of visualOrder(words, lineDir || "ltr")) {
-      const arabic = isArabic(word), wordDy = R.gauss(0, 1.8 * (0.3 + M)), wordInt = R.uniform(0.8, 1.0), wordBold = R.uniform(-0.3, 0.7), wWeight = this.pickWeight();
-      const driftAt = x => (drift[Math.min(Math.max(x | 0, 0), PW - 1)] - 0.5) * 3;
+      const arabic = isArabic(word), wordDy = R.gauss(0, 0.9 * (0.2 + M)), wordInt = R.uniform(0.93, 1.0), wordBold = this.penBold + R.gauss(0, 0.03), wWeight = this.pickWeight();
+      const driftAt = x => (drift[Math.min(Math.max(x | 0, 0), PW - 1)] - 0.5) * 2;
       if (arabic) {   // written stroke by stroke, the pen lifting at the letters that do not join; each stroke has its own tilt, size and pressure
         const wArW = this.pickArWeight(), strokes = [], penPress = R.uniform(0.85, 1.15);   // how hard this word is pressed
         for (const seg of splitStrokes(word)) {
           const p = this.glyphParams(R.next() < 0.85 ? wArW : this.pickArWeight(), this.arFont.thicken ? 0 : wordBold * 0.5, false);
-          p.rot *= 1.1; p.shear = p.shear * 0.3 + R.gauss(0, 0.05 * M);
+          p.rot *= 1.1; p.shear = p.shear * 0.3 + R.gauss(0, 0.025 * M);
           p.sx = Math.max(0.8, R.gauss(1.05, 0.10 * (0.5 + M)));   // strokes stretch sideways, like a drawn-out connection
           p.sy = Math.max(0.8, R.gauss(1, 0.08 * (0.5 + M)));
           p.warp *= 1.1; p.pen = penPress * R.uniform(0.9, 1.1);
-          p.intensity = wordInt * R.uniform(0.85, 1);
+          p.intensity = wordInt * R.uniform(0.94, 1);
           const penW = this.arFont.thicken * this.arFs * p.pen;   // the ballpoint line widens every stroke a little
-          strokes.push({ seg, p, w: (this.measureAr(seg, p.weight) * p.sx + penW) * this.narrow * R.uniform(0.97, 1.04), sdy: R.gauss(0, 2.0 * (0.3 + M)) });
+          strokes.push({ seg, p, w: (this.measureAr(seg, p.weight) * p.sx + penW) * this.narrow * R.uniform(0.97, 1.04), sdy: R.gauss(0, 1.0 * (0.2 + M)) });
         }
         const wordWidth = strokes.reduce((a, s) => a + s.w, 0);
         let xRight = pen + wordWidth;   // strokes run right to left inside the word
@@ -609,23 +613,23 @@ class Handwriter {
       } else {
         let prev = null;
         for (const ch of word) {
-          const p = this.glyphParams(R.next() < 0.92 ? wWeight : this.pickWeight(), wordBold, R.next() < 0.05 * M); p.intensity = wordInt * R.uniform(0.82, 1);
-          pieces.push({ x: pen, dy: wordDy + R.gauss(0, 1.5 * (0.3 + M)) + pen * slope + driftAt(pen), text: ch, p, arabic: false });
-          pen += this.advance(prev, ch) * R.uniform(0.95, 1.07) + R.gauss(0, 1.2 * M);
+          const p = this.glyphParams(wWeight, wordBold); p.intensity = wordInt * R.uniform(0.95, 1);
+          pieces.push({ x: pen, dy: wordDy + R.gauss(0, 0.6 * (0.2 + M)) + pen * slope + driftAt(pen), text: ch, p, arabic: false });
+          pen += this.step(prev, ch, p.sx);
           prev = ch;
         }
       }
-      pen += spaceW * R.uniform(0.95, 1.35);
+      pen += spaceW * R.uniform(1.0, 1.2);
     }
     const width = pen, lineLeft = rtlPage ? this.pw - textX - width : (label ? textX : startX);
     for (const pc of pieces) this.drawGlyph(ink, pc.text, pc.p, lineLeft + pc.x, baseline + pc.dy, pc.arabic);
     this.maxPen = Math.max(this.maxPen, lineLeft + width); this.minPen = Math.min(this.minPen, lineLeft);
     if (label) {   // the number sits at the margin, whichever side that is
-      const wWeight2 = this.pickWeight(), wordBold2 = R.uniform(-0.3, 0.7), wordDy2 = R.gauss(0, 1.8 * (0.3 + M)), lp = []; let lw = 0, prev = null;
+      const wWeight2 = this.pickWeight(), wordBold2 = this.penBold + R.gauss(0, 0.03), wordDy2 = R.gauss(0, 0.9 * (0.2 + M)), lp = []; let lw = 0, prev = null;
       for (const ch of label) {
-        const p = this.glyphParams(wWeight2, wordBold2, false); p.intensity = R.uniform(0.85, 1);
-        lp.push({ x: lw, dy: wordDy2 + R.gauss(0, 1.5 * (0.3 + M)), text: ch, p });
-        lw += this.advance(prev, ch) * R.uniform(0.95, 1.07); prev = ch;
+        const p = this.glyphParams(wWeight2, wordBold2); p.intensity = R.uniform(0.95, 1);
+        lp.push({ x: lw, dy: wordDy2 + R.gauss(0, 0.6 * (0.2 + M)), text: ch, p });
+        lw += this.step(prev, ch, p.sx); prev = ch;
       }
       const lx = rtlPage ? this.pw - startX - lw : startX;
       for (const pc of lp) this.drawGlyph(ink, pc.text, pc.p, lx + pc.x, baseline + pc.dy, false);
@@ -671,13 +675,13 @@ class Handwriter {
     ink.globalAlpha = 1;
     // pen pressure: lighter patches and fine ballpoint streaks
     ink.globalCompositeOperation = "destination-out";
-    ink.globalAlpha = 0.38; ink.drawImage(noiseAlpha(PW, PH, 26, R, [0, 0, 0], 3), 0, 0);
-    ink.globalAlpha = 0.14; ink.drawImage(noiseAlpha(PW, PH, 3, R, [0, 0, 0], 1), 0, 0);
+    ink.globalAlpha = 0.14; ink.drawImage(noiseAlpha(PW, PH, 26, R, [0, 0, 0], 3), 0, 0);
+    ink.globalAlpha = 0.06; ink.drawImage(noiseAlpha(PW, PH, 3, R, [0, 0, 0], 1), 0, 0);
     // colour the ink, pooling darker in places
     ink.globalCompositeOperation = "source-in"; ink.globalAlpha = 1; ink.fillStyle = `rgb(${this.ink.join(",")})`; ink.fillRect(0, 0, PW, PH);
-    ink.globalCompositeOperation = "source-atop"; ink.globalAlpha = 0.28; ink.drawImage(noiseAlpha(PW, PH, 60, R, [0, 0, 0], 2), 0, 0);
+    ink.globalCompositeOperation = "source-atop"; ink.globalAlpha = 0.14; ink.drawImage(noiseAlpha(PW, PH, 60, R, [0, 0, 0], 2), 0, 0);
     ink.globalCompositeOperation = "source-over"; ink.globalAlpha = 1;
-    pc.globalCompositeOperation = "multiply"; if ("filter" in pc) pc.filter = "blur(0.4px)"; pc.drawImage(inkC, 0, 0); if ("filter" in pc) pc.filter = "none"; pc.globalCompositeOperation = "source-over";
+    pc.globalCompositeOperation = "multiply"; if ("filter" in pc) pc.filter = "blur(0.3px)"; pc.drawImage(inkC, 0, 0); if ("filter" in pc) pc.filter = "none"; pc.globalCompositeOperation = "source-over";
     inkC.width = 0;
     note(0.82, "ink dried"); await tick();
 
@@ -700,7 +704,7 @@ class Handwriter {
     sc.restore();
     // the sheet, gently bent so lines and writing curve together
     const bend = noise1d(PH, 520, R);
-    for (let y = 0; y < PH; y += 4) { const dx = (bend[y] - 0.5) * 7; sc.drawImage(paper, 0, y, PW, 4, sheetX + dx, SY + y, PW, 4); }
+    for (let y = 0; y < PH; y += 4) { const dx = (bend[y] - 0.5) * 4; sc.drawImage(paper, 0, y, PW, 4, sheetX + dx, SY + y, PW, 4); }
     paper.width = 0;
     // coil through punched holes
     sc.save(); if (rtl) { sc.translate(SW, 0); sc.scale(-1, 1); }
@@ -716,7 +720,7 @@ class Handwriter {
     note(0.9, "notebook on the desk"); await tick();
 
     // ---- camera
-    const angle = R.uniform(-1.6, -0.6) * Math.PI / 180 * (rtl ? -1 : 1), key = R.uniform(0.008, 0.02), cropX = rtl ? SW - CROP_X - PHOTO_W : CROP_X;
+    const angle = R.uniform(-1.6, -0.6) * Math.PI / 180 * (rtl ? -1 : 1), key = R.uniform(0.005, 0.012), cropX = rtl ? SW - CROP_X - PHOTO_W : CROP_X;
     const photo = mk(PHOTO_W, PHOTO_H), px = photo.getContext("2d"); px.imageSmoothingQuality = "high";
     px.save(); px.translate(-cropX, -CROP_Y); px.translate(SW / 2, SH / 2); px.rotate(angle); px.translate(-SW / 2, -SH / 2);
     for (let y = 0; y < SH; y += 4) { const s = 1 + key * ((y + 2 - SH / 2) / (SH / 2)); px.drawImage(scene, 0, y, SW, 4, SW / 2 - (SW / 2) * s, y, SW * s, 4.5); }
@@ -734,7 +738,7 @@ class Handwriter {
       else outW = Math.min(PHOTO_W, Math.max(1000, this.maxPen + SX - CROP_X + 380)) | 0;
     }
     const out = mk(outW, outH), oc = out.getContext("2d");
-    if ("filter" in oc) oc.filter = "blur(0.5px)"; oc.drawImage(photo, -outX, 0); photo.width = 0;
+    if ("filter" in oc) oc.filter = "blur(0.35px)"; oc.drawImage(photo, -outX, 0); photo.width = 0;
     note(1, "photo taken");
     const blob = await new Promise(res => out.toBlob(res, this.o.format === "png" ? "image/png" : "image/jpeg", 0.86));
     out.width = 0;
@@ -761,10 +765,10 @@ Handwriter.prototype.renderOnPhoto = async function (rows, note) {
   for (let i = 0, n = 6 + 14 * M; i < n; i++) { const x = R.uniform(MARGIN_X, this.pw - 60), y = R.uniform(RULES[1], RULES[FIRST_ROW + this.capacity]), r = R.uniform(0.5, 1.4); ink.globalAlpha = R.uniform(0.15, 0.45); ink.beginPath(); ink.arc(x, y, r, 0, 6.29); ink.fill(); }
   ink.globalAlpha = 1;
   ink.globalCompositeOperation = "destination-out";
-  ink.globalAlpha = 0.38; ink.drawImage(noiseAlpha(PW, PH, 26, R, [0, 0, 0], 3), 0, 0);
-  ink.globalAlpha = 0.14; ink.drawImage(noiseAlpha(PW, PH, 3, R, [0, 0, 0], 1), 0, 0);
+  ink.globalAlpha = 0.14; ink.drawImage(noiseAlpha(PW, PH, 26, R, [0, 0, 0], 3), 0, 0);
+  ink.globalAlpha = 0.06; ink.drawImage(noiseAlpha(PW, PH, 3, R, [0, 0, 0], 1), 0, 0);
   ink.globalCompositeOperation = "source-in"; ink.globalAlpha = 1; ink.fillStyle = `rgb(${this.ink.join(",")})`; ink.fillRect(0, 0, PW, PH);
-  ink.globalCompositeOperation = "source-atop"; ink.globalAlpha = 0.28; ink.drawImage(noiseAlpha(PW, PH, 60, R, [0, 0, 0], 2), 0, 0);
+  ink.globalCompositeOperation = "source-atop"; ink.globalAlpha = 0.14; ink.drawImage(noiseAlpha(PW, PH, 60, R, [0, 0, 0], 2), 0, 0);
   ink.globalCompositeOperation = "source-over"; ink.globalAlpha = 1;
   const src = ink.getImageData(0, 0, PW, PH).data; inkC.width = 0;
   note(0.7, "ink dried"); await tick();
@@ -797,7 +801,7 @@ Handwriter.prototype.renderOnPhoto = async function (rows, note) {
   wc.putImageData(out, 0, 0);
   const photo = mk(W, H), pc = photo.getContext("2d");
   pc.drawImage(photoImg, 0, 0, W, H);
-  pc.globalCompositeOperation = "multiply"; if ("filter" in pc) pc.filter = "blur(0.4px)"; pc.drawImage(warped, 0, 0);
+  pc.globalCompositeOperation = "multiply"; if ("filter" in pc) pc.filter = "blur(0.3px)"; pc.drawImage(warped, 0, 0);
   pc.filter = "none"; pc.globalCompositeOperation = "source-over"; warped.width = 0;
   let outX = 0, outW = W, outH = H;
   if (this.o.crop && this.pages.length === 1 && lastRow < 14) {
