@@ -41,6 +41,16 @@ The **Paper** picker offers the drawn notebook (default) or photos of real empty
 writing is bent onto the photo's own ruled lines and darkens the paper the way ink would, so the photo's light and
 shadows fall on it. A photo page holds fewer lines than the drawn one (about 27-29), so long texts need more pages.
 
+### Several pages
+
+When the text runs over more than one page, the pages alternate like a real spiral notebook: page 1 is the front of a
+sheet (binding on the left, or on the right for an Arabic page), page 2 its back with the binding on the other side,
+and so on. On the drawn notebook the coil, shadow, light and camera tilt move to the other side; on a photo paper the
+photo is flipped (the writing never is) and its measured lines with it, so the text still sits on the lines and stops
+short of the punched holes. Each page of a set also gets its own slight tilt and lighting, like separate photos.
+Mirroring the photo mirrors anything else in it too (keyboard letters read backwards on the back pages). A photo of
+your own paper is never flipped. `--one-side` on the command line turns the alternation off.
+
 ### Your own paper (web app)
 
 The **Your own paper** card takes a photo of the viewer's own empty lined paper (camera or gallery on a phone). The

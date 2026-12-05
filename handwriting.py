@@ -54,7 +54,8 @@ ARABIC_FONT_CHOICES = {
 }
 
 DEFAULTS = dict(text="hey how r u", pages=1, gap=0, seed=7, mess=0.45, font="kalam", arabic_font="arslan",
-                size=0.54, narrow=0.88, crop="auto", tidy=True, ink="#1e349e", fit=True, dir="auto", paper="drawn")
+                size=0.54, narrow=0.88, crop="auto", tidy=True, ink="#1e349e", fit=True, dir="auto", paper="drawn",
+                alternate=True)
 SIZE_MIN, SIZE_MAX = 0.40, 0.74
 
 # page geometry (page pixels)
@@ -155,12 +156,16 @@ def section_geometry(ys, x_start, x_end, skip, tail, box):
                 skip=skip, box=box, pw=pw, capacity=max(1, min(CAPACITY, K - skip - tail)))
 
 
-def builtin_sections(p):
-    """The single writing area of a built-in paper photo (web/papers)."""
+def builtin_sections(p, mirror=False):
+    """The single writing area of a built-in paper photo (web/papers). mirror: the same photo flipped left to right,
+    the back of the sheet, with the binding on the other side."""
     W, H = p["width"], p["height"]
     xs = np.arange(W, dtype=np.float32)
     ys = np.array([np.interp(xs, p["sample_x"], r) for r in p["rules"]], np.float32)
-    return [section_geometry(ys, p["x_start"], p["x_end"], p.get("skip", 1), 1, (0, 0, W, H))]
+    x_start, x_end = p["x_start"], p["x_end"]
+    if mirror:
+        ys, x_start, x_end = ys[:, ::-1].copy(), W - 1 - x_end, W - 1 - x_start
+    return [section_geometry(ys, x_start, x_end, p.get("skip", 1), 1, (0, 0, W, H))]
 
 
 def photo_sections(path, area="whole", box=None):
@@ -387,6 +392,9 @@ class Handwriter:
         self.fit = bool(o["fit"])                        # grow or shrink the letters so the pages come out full
         self.tidy = bool(o["tidy"])
         self.crop = o["crop"]
+        # several pages alternate like a real notebook: the front of a sheet, then the back of it with the binding
+        # on the other side
+        self.alternate = bool(o.get("alternate", True)) and self.n_pages != 1
         self.ink_rgb = parse_color(o["ink"])
         self.font_files = font_paths(o["font"])
         self.ar_files, self.ar_thicken = arabic_font_paths(o["arabic_font"])
@@ -415,19 +423,24 @@ class Handwriter:
         # the sheet: drawn by the renderer, a built-in photo of an empty page (web/papers), or the user's own photo
         # given as {"file": path, "area": whole|left|right|both, "box": [x0, y0, x1, y1] or None}
         paper = o.get("paper") or "drawn"
-        self.paper_file, self.sections = None, []
+        self.paper_file, self.sections, self.sections_back, self.builtin = None, [], None, False
         if isinstance(paper, dict):
             self.paper_file = paper["file"]
             self.sections = photo_sections(paper["file"], paper.get("area", "whole"), paper.get("box"))
         elif paper in available_papers():
             self.paper_file = os.path.join(PAPER_DIR, available_papers()[paper]["file"])
             self.sections = builtin_sections(available_papers()[paper])
+            self.builtin = True
+            if self.alternate:
+                self.sections_back = builtin_sections(available_papers()[paper], mirror=True)
         self.paper = bool(self.sections)
         self.pw, self.right_limit, self.capacity = PW, RIGHT_LIMIT, CAPACITY
         if self.sections:
-            self.pw = min(sc["pw"] for sc in self.sections)       # every area gets lines it can hold
+            self.pw = min(sc["pw"] for sc in self.sections + (self.sections_back or []))   # every area holds its lines
             self.right_limit = self.pw - 85
             self.capacity = sum(sc["capacity"] for sc in self.sections)
+        if self.alternate and not isinstance(paper, dict):
+            self.right_limit -= 60          # the back of a sheet has the punched holes at the end of the lines
 
     def _set_size(self, size):
         self.size = size
@@ -824,9 +837,11 @@ class Handwriter:
         ps = self.seed + 1000 * page_idx
         report = progress or (lambda f, m: None)
         rtl = self.page_dir == "rtl"
+        back = self.is_back(page_idx)
         if self.paper:
-            return self._render_on_photo(rows, ps, report)
-        margin_x = PW - MARGIN_X if rtl else MARGIN_X
+            return self._render_on_photo(rows, ps, report, back)
+        margin_x = PW - MARGIN_X if rtl else MARGIN_X        # the margin is where the writing starts
+        bind_right = rtl != back                              # the binding: on the writing's side on the front of a sheet
 
         # ---- paper
         paper = np.ones((PH, PW, 3), np.float32) * (np.array([251, 251, 249], np.float32) / 255)
@@ -835,7 +850,7 @@ class Handwriter:
         yy, xx = np.mgrid[0:PH, 0:PW].astype(np.float32)
         paper *= (0.90 + 0.09 * shade)[..., None]
         paper *= (0.985 + 0.015 * grain)[..., None]
-        light_x = (PW - xx) if rtl else xx
+        light_x = (PW - xx) if bind_right else xx
         paper *= (0.93 + 0.08 * (light_x / PW) - 0.03 * (yy / PH))[..., None]
         paper[..., 2] *= 1.01
         pimg = Image.fromarray((np.clip(paper, 0, 1) * 255).astype(np.uint8)).convert("RGBA")
@@ -884,7 +899,7 @@ class Handwriter:
         sheet_img = Image.fromarray((np.clip(sheet, 0, 1) * 255).astype(np.uint8))
         report(0.82, "ink dried")
 
-        # ---- scene: desk, notebook, coil (built with the binding on the left, mirrored for Arabic)
+        # ---- scene: desk, notebook, coil (built with the binding on the left, mirrored when it is on the right)
         SW, SH = 2100, 2800
         desk = np.ones((SH, SW, 3), np.float32) * (np.array([150, 104, 64], np.float32) / 255)
         grain_v = np.asarray(Image.fromarray((np.random.default_rng(ps + 70).random((SH // 40 + 2, SW // 3 + 2)) * 255).astype(np.uint8))
@@ -910,7 +925,7 @@ class Handwriter:
             cd.arc([sx - 92, hy + 2, sx - 40, hy + 58], start=60, end=250, fill=(8, 8, 10, 255), width=8)
             hy += 80
         coil = coil.filter(ImageFilter.GaussianBlur(0.8))
-        if rtl:
+        if bind_right:
             binding, sh, coil = ImageOps.mirror(binding), ImageOps.mirror(sh), ImageOps.mirror(coil)
             sheet_x = SW - sx - PW
         else:
@@ -921,7 +936,7 @@ class Handwriter:
         scene.alpha_composite(coil)
 
         # ---- camera
-        angle = math.radians(R.uniform(-1.6, -0.6)) * (-1 if rtl else 1)
+        angle = math.radians(R.uniform(-1.6, -0.6)) * (-1 if bind_right else 1)
         key = R.uniform(0.005, 0.012)
         cx, cy = SW / 2, SH / 2
 
@@ -934,7 +949,7 @@ class Handwriter:
         scene = scene.convert("RGB").transform((SW, SH), Image.PERSPECTIVE, find_coeffs([cam(*p) for p in src], src),
                                                resample=Image.BICUBIC)
         W, H = PHOTO_W, PHOTO_H
-        crop_x = (SW - 170 - W) if rtl else 170
+        crop_x = (SW - 170 - W) if bind_right else 170
         photo = scene.crop((crop_x, 150, crop_x + W, 150 + H))
         arr = np.asarray(photo, np.float32) / 255
         pyy, pxx = np.mgrid[0:H, 0:W].astype(np.float32)
@@ -978,15 +993,22 @@ class Handwriter:
         alpha = np.clip(alpha + np.asarray(spk, np.float32) / 255 * 0.7, 0, 1)
         return alpha, row
 
-    def _render_on_photo(self, rows, ps, report):
+    def is_back(self, page_idx):
+        """Pages 2, 4, ... of several are the backs of the sheets: the binding is on the other side."""
+        return self.alternate and page_idx % 2 == 1 and len(self.pages or []) > 1
+
+    def _render_on_photo(self, rows, ps, report, back=False):
         """Write on a photographed empty page: the ink is drawn on a flat page, then bent onto the photo's
         own ruled lines (each page line lands on a photo line), and darkens the paper the way ink would,
         so the photo's light and shadows fall on the writing too. With several areas (the two pages of an
         open notebook) the rows fill them in reading order: left to right, or right to left on an Arabic page."""
         rtl = self.page_dir == "rtl"
         img = Image.open(self.paper_file).convert("RGB")
+        sections = self.sections
+        if back and self.sections_back:              # the back of the sheet: only the photo is flipped, the writing is not
+            img, sections = ImageOps.mirror(img), self.sections_back
         W, H = img.size
-        order = sorted(self.sections, key=lambda sc: sc["box"][0], reverse=rtl)
+        order = sorted(sections, key=lambda sc: sc["box"][0], reverse=rtl)
         A = np.zeros((H, W), np.float32)
         report(0.05, "paper ready")
         start, full_pw, last = 0, self.pw, None
@@ -1021,8 +1043,29 @@ class Handwriter:
             else:
                 right = int(min(W, max(1000, sec["x_start"] + (self.max_pen + 380) * sec["scale"])))
                 res = res.crop((0, 0, right, bottom))
+        if self.builtin and len(self.pages or []) > 1:
+            res = self._another_shot(res, ps)
         report(1.0, "photo taken")
         return res
+
+    @staticmethod
+    def _another_shot(img, ps):
+        """Every page of a set is its own photo: the phone held a little differently, the light a little different."""
+        R = random.Random(ps + 91)
+        W, H = img.size
+        ang = R.uniform(-0.5, 0.5)
+        zoom = 1.035 + R.uniform(0, 0.012)
+        img = img.rotate(ang, resample=Image.BICUBIC, translate=(R.uniform(-8, 8), R.uniform(-8, 8)))
+        zw, zh = round(W * zoom), round(H * zoom)
+        img = img.resize((zw, zh), Image.BICUBIC).crop(((zw - W) // 2, (zh - H) // 2, (zw - W) // 2 + W, (zh - H) // 2 + H))
+        a = np.asarray(img, np.float32) / 255
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        t = R.uniform(0, 2 * math.pi)
+        ramp = ((xx / W - 0.5) * math.cos(t) + (yy / H - 0.5) * math.sin(t))          # light falling from one side
+        a *= (R.uniform(0.95, 1.04) + R.uniform(0.03, 0.07) * ramp)[..., None]
+        tint = R.uniform(-0.015, 0.015)
+        a *= np.array([1 + tint, 1.0, 1 - tint], np.float32)
+        return Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
 
     @staticmethod
     def _warp_to_photo(alpha, sec, W, H):

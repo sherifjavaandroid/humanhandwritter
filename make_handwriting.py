@@ -27,6 +27,7 @@ ap.add_argument("--ink", default=DEFAULTS["ink"], help="ink colour as hex, e.g. 
 ap.add_argument("--crop", choices=["auto", "full"], default="auto", help="auto: a short single-page note gets a closer photo")
 ap.add_argument("--format", choices=["jpg", "png"], default="jpg", help="file type for multi-page output")
 ap.add_argument("--paper", default="drawn", help="drawn, or a photographed paper from web/papers: " + ", ".join(available_papers()))
+ap.add_argument("--one-side", action="store_true", help="every page a front page (by default pages 2, 4, ... are the backs of the sheets, binding on the other side)")
 ap.add_argument("--raw", action="store_true", help="keep the input as is: blank lines become empty ruled lines, no definition splitting")
 args = ap.parse_args()
 
@@ -37,7 +38,8 @@ if args.file:
 
 hw = Handwriter(text=text, pages=args.pages, gap=args.gap, seed=args.seed, mess=args.mess, font=args.font,
                 size=args.size, narrow=args.narrow, ink=args.ink, crop=args.crop, tidy=not args.raw, fit=not args.no_fit,
-                arabic_font=args.arabic_font, dir=args.dir, paper=args.paper)
+                arabic_font=args.arabic_font, dir=args.dir, paper=args.paper,
+                alternate=not args.one_side)
 pages = hw.layout()
 for w in hw.warnings:
     print("warning:", w)
