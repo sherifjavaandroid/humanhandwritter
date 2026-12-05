@@ -71,6 +71,15 @@
   .lightbox img { max-width: 96vw; max-height: 96vh; border-radius: 6px; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
   small.tip { display: block; color: var(--ink-soft); font-size: 12px; margin-top: 2px; }
   [hidden] { display: none !important; }
+  .papers { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .paper { position: relative; display: block; margin: 0; cursor: pointer; border: 2px solid var(--line); border-radius: 10px; overflow: hidden; background: #fff; font-weight: 500; }
+  .paper input { position: absolute; opacity: 0; pointer-events: none; }
+  .paper img, .paper .drawn { display: block; width: 100%; aspect-ratio: 3 / 4; object-fit: cover; }
+  .paper .drawn { background: #fbfbf9 repeating-linear-gradient(180deg, transparent 0 9px, #9eb6e0 9px 10px);
+    box-shadow: inset 16px 0 0 -14px #ec606c, inset 0 0 0 1px #eee; }
+  .paper span { display: block; padding: 4px 6px; font-size: 12px; line-height: 1.3; color: var(--ink); }
+  .paper:has(input:checked) { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(43,71,184,.25); }
+  .paper:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: 2px; }
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
   .tab { background: none; color: var(--ink-soft); border-radius: 8px 8px 0 0; padding: 8px 14px; border-bottom: 2px solid transparent; margin-bottom: -1px; font-weight: 600; }
   .tab:hover { background: var(--accent-soft, #eef1fb); }
@@ -120,6 +129,11 @@
       <button id="read" class="primary" type="button" disabled>Read text from images</button>
       <div class="status" id="ocrStatus"></div>
       <small class="tip" style="margin-bottom:14px">The text lands in the "Type text" tab so you can fix mistakes before generating.</small>
+    </div>
+
+    <label id="paperLabel">Paper</label>
+    <div class="papers" id="papers" role="radiogroup" aria-labelledby="paperLabel">
+      <label class="paper"><input type="radio" name="paper" value="drawn" checked><div class="drawn"></div><span>Drawn notebook</span></label>
     </div>
 
     <div class="row">
@@ -240,6 +254,18 @@ async function init() {
   if (!asel.options.length) { const op = document.createElement("option"); op.value = ""; op.textContent = "not available on this server"; asel.appendChild(op); asel.disabled = true; }
   else asel.value = cfg.defaults.arabic_font in (cfg.arabic_fonts || {}) ? cfg.defaults.arabic_font : asel.options[0].value;
   $("#pages").max = cfg.max_pages;
+  for (const p of cfg.papers || []) {
+    const lab = document.createElement("label"); lab.className = "paper"; lab.title = `${p.name} (${p.lines} lines a page)`;
+    lab.innerHTML = `<input type="radio" name="paper"><img loading="lazy" alt=""><span></span>`;
+    lab.querySelector("input").value = p.id; lab.querySelector("img").src = "/web/papers/" + p.file;
+    lab.querySelector("span").textContent = p.name;
+    $("#papers").appendChild(lab);
+  }
+  let savedPaper = null;
+  try { savedPaper = localStorage.getItem("hw-paper"); } catch (e) {}
+  const pick = savedPaper && document.querySelector(`input[name=paper][value="${CSS.escape(savedPaper)}"]`);
+  if (pick) pick.checked = true;
+  $("#papers").addEventListener("change", e => { try { localStorage.setItem("hw-paper", e.target.value); } catch (er) {} });
   let saved = null;
   try { saved = localStorage.getItem("hw-text"); } catch (e) {}
   $("#text").value = saved || cfg.sample_text;
@@ -255,6 +281,7 @@ function readOpts() {
     seed: +$("#seed").value, mess: +$("#mess").value, size: +$("#size").value, narrow: +$("#narrow").value,
     ink: $("#ink").value, format: $("#format").value, crop: $("#crop").checked, fit: $("#fit").checked, tidy: true,
     arabic_font: $("#arfont").value, dir: "auto",
+    paper: (document.querySelector("input[name=paper]:checked") || {}).value || "drawn",
   };
 }
 

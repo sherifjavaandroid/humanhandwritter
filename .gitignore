@@ -21,3 +21,4 @@ fonts/ArslanWessamB.ttf
 *.zip
 *.jpg
 !web/*.jpg
+!web/papers/*.jpg

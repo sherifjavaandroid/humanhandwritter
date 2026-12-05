@@ -9,7 +9,8 @@ import os, io, sys, json, time, uuid, queue, zipfile, argparse, threading, webbr
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
-from handwriting import Handwriter, DEFAULTS, CAPACITY, available_fonts, available_arabic_fonts, save_image
+from handwriting import (Handwriter, DEFAULTS, CAPACITY, available_fonts, available_arabic_fonts, available_papers,
+                         paper_geometry, save_image)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
@@ -51,6 +52,9 @@ def clean_opts(body):
     ink = str(body.get("ink", DEFAULTS["ink"]))
     if len(ink) != 7 or ink[0] != "#" or any(c not in "0123456789abcdefABCDEF" for c in ink[1:]):
         raise ValueError("ink colour must look like #1e349e")
+    paper = str(body.get("paper", "drawn"))
+    if paper != "drawn" and paper not in available_papers():
+        raise ValueError("unknown paper")
     fmt = body.get("format", "jpg")
     if fmt not in ("jpg", "png"):
         raise ValueError("format must be jpg or png")
@@ -58,7 +62,7 @@ def clean_opts(body):
                 seed=num("seed", -10 ** 9, 10 ** 9, int), mess=num("mess", 0, 1), font=font,
                 size=num("size", 0.35, 0.8), narrow=num("narrow", 0.6, 1.2), ink=ink,
                 crop="auto" if body.get("crop", True) else "full", tidy=bool(body.get("tidy", True)),
-                fit=bool(body.get("fit", True)), arabic_font=arabic_font, dir=direction), fmt
+                fit=bool(body.get("fit", True)), arabic_font=arabic_font, dir=direction, paper=paper), fmt
 
 
 JOB_TTL = 3 * 3600   # generated pages are kept this long
@@ -177,7 +181,10 @@ class Handler(BaseHTTPRequestHandler):
                 with open(SAMPLE, encoding="utf-8") as fh:
                     sample = fh.read()
             return self.send_json({"fonts": available_fonts(), "arabic_fonts": available_arabic_fonts(), "defaults": DEFAULTS,
-                                   "sample_text": sample, "capacity": CAPACITY, "max_pages": MAX_PAGES})
+                                   "sample_text": sample, "capacity": CAPACITY, "max_pages": MAX_PAGES,
+                                   "papers": [dict(id=p["id"], name=p["name"], file=p["file"],
+                                                   lines=min(CAPACITY, paper_geometry(p)["capacity"]))
+                                              for p in available_papers().values()]})
         if path.startswith("/api/jobs/"):
             job = JOBS.get(path.rsplit("/", 1)[1])
             if not job:

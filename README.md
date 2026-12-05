@@ -35,11 +35,29 @@ to embed it before publishing and `python embed_fonts.py --strip` before committ
 stroke gets its own size, tilt and pressure. On Linux (where Pillow has the raqm layout engine, as on the server) all the
 Arabic hands work; on Windows without raqm only Amiri is available, because the other fonts rely on OpenType shaping.
 
+## Paper
+
+The **Paper** picker offers the drawn notebook (default) or photos of real empty notebook pages. On a photo, the
+writing is bent onto the photo's own ruled lines and darkens the paper the way ink would, so the photo's light and
+shadows fall on it. A photo page holds fewer lines than the drawn one (about 27-29), so long texts need more pages.
+
+To add your own photo of an empty ruled page (lines straight-ish, whole page in view):
+
+```
+python add_paper.py photo.jpg --name "My notebook" --rotate cw --debug
+```
+
+`--rotate` turns the photo so the lines run across with the binding on the left (`cw`, `ccw`, `180` or `none`).
+`--debug` saves `<id>_debug.png` with the lines that were found, to check them. The photo and its line positions go to
+`web/papers/` (`papers.json`). The local app picks new papers up on restart; for the online page, copy the contents of
+`papers.json` into the `PAPERS` constant in `web/handwriting_studio.html` and publish the `papers/` folder with it.
+
 ## Command line
 
 ```
 python make_handwriting.py --text "hey how r u" --out note.jpg
 python make_handwriting.py --file sample_text.txt --pages 6 --outdir result --gap 1 --seed 3
+python make_handwriting.py --file sample_text.txt --pages 2 --outdir result --paper notebook-tabs
 python make_handwriting.py --help
 ```
 
@@ -75,5 +93,7 @@ checking before generating. The local/server page reads with Tesseract.js on the
 - `web/index.html` - the page
 - `handwriting.py` - the renderer (letters, paper, coil, camera)
 - `make_handwriting.py` - command-line wrapper
+- `add_paper.py` - turns a photo of an empty ruled page into a paper choice
+- `web/papers/` - the paper photos and their measured lines
 - `fonts/` - handwriting fonts (Google Fonts, open licences)
 - `sample_text.txt` - the sample loaded into the editor

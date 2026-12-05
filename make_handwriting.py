@@ -4,7 +4,7 @@
   python make_handwriting.py --file notes.txt --pages 6 --outdir result --gap 1 --seed 3
 """
 import os, argparse
-from handwriting import Handwriter, DEFAULTS, CAPACITY, available_fonts, available_arabic_fonts, save_image
+from handwriting import Handwriter, DEFAULTS, CAPACITY, available_fonts, available_arabic_fonts, available_papers, save_image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -26,6 +26,7 @@ ap.add_argument("--narrow", type=float, default=DEFAULTS["narrow"], help="horizo
 ap.add_argument("--ink", default=DEFAULTS["ink"], help="ink colour as hex, e.g. #1e349e (blue) or #1c1c22 (black)")
 ap.add_argument("--crop", choices=["auto", "full"], default="auto", help="auto: a short single-page note gets a closer photo")
 ap.add_argument("--format", choices=["jpg", "png"], default="jpg", help="file type for multi-page output")
+ap.add_argument("--paper", default="drawn", help="drawn, or a photographed paper from web/papers: " + ", ".join(available_papers()))
 ap.add_argument("--raw", action="store_true", help="keep the input as is: blank lines become empty ruled lines, no definition splitting")
 args = ap.parse_args()
 
@@ -36,7 +37,7 @@ if args.file:
 
 hw = Handwriter(text=text, pages=args.pages, gap=args.gap, seed=args.seed, mess=args.mess, font=args.font,
                 size=args.size, narrow=args.narrow, ink=args.ink, crop=args.crop, tidy=not args.raw, fit=not args.no_fit,
-                arabic_font=args.arabic_font, dir=args.dir)
+                arabic_font=args.arabic_font, dir=args.dir, paper=args.paper)
 pages = hw.layout()
 for w in hw.warnings:
     print("warning:", w)
@@ -45,7 +46,7 @@ print("fonts:", ", ".join(os.path.basename(p) for p in hw.font_files), f"| lette
 if len(pages) == 1 and not args.outdir:
     photo = hw.render_page(pages[0], 0)
     save_image(photo, args.out)
-    print(f"lines written: {len(pages[0])} of {CAPACITY}")
+    print(f"lines written: {len(pages[0])} of {hw.capacity}")
     print("saved:", args.out, photo.size)
 else:
     outdir = args.outdir or os.path.join(HERE, "pages")
@@ -53,4 +54,4 @@ else:
     for i, photo in hw.iter_pages():
         path = os.path.join(outdir, f"page_{i + 1:02d}.{args.format}")
         save_image(photo, path)
-        print(f"page {i + 1}: {len(pages[i])} lines of {CAPACITY} -> {path}")
+        print(f"page {i + 1}: {len(pages[i])} lines of {hw.capacity} -> {path}")

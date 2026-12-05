@@ -54,7 +54,7 @@ ARABIC_FONT_CHOICES = {
 }
 
 DEFAULTS = dict(text="hey how r u", pages=1, gap=0, seed=7, mess=0.7, font="kalam", arabic_font="arslan",
-                size=0.54, narrow=0.88, crop="auto", tidy=True, ink="#1e349e", fit=True, dir="auto")
+                size=0.54, narrow=0.88, crop="auto", tidy=True, ink="#1e349e", fit=True, dir="auto", paper="drawn")
 SIZE_MIN, SIZE_MAX = 0.40, 0.74
 
 # page geometry (page pixels)
@@ -103,6 +103,39 @@ def available_arabic_fonts():
             continue
         out[k] = label
     return out
+
+
+PAPER_DIR = os.path.join(HERE, "web", "papers")
+_papers = None
+
+
+def available_papers():
+    """{id: entry} for the photographed paper backgrounds in web/papers (made with add_paper.py)."""
+    global _papers
+    if _papers is None:
+        _papers = {}
+        try:
+            import json
+            with open(os.path.join(PAPER_DIR, "papers.json"), encoding="utf-8") as fh:
+                for p in json.load(fh):
+                    if os.path.exists(os.path.join(PAPER_DIR, p["file"])):
+                        _papers[p["id"]] = p
+        except (OSError, ValueError):
+            pass
+    return _papers
+
+
+def paper_geometry(p):
+    """Rule positions of a paper photo for every image column, plus the page width and line count it offers."""
+    W = p["width"]
+    xs = np.arange(W, dtype=np.float32)
+    ys = np.array([np.interp(xs, p["sample_x"], r) for r in p["rules"]], np.float32)   # (K, W)
+    mid = int((p["x_start"] + p["x_end"]) / 2)
+    spacing = np.diff(ys[:, mid])                                                       # (K-1,)
+    scale = float(np.median(spacing)) / LINE_GAP                                        # photo px per page px
+    pw = int(min(PW, (p["x_end"] - p["x_start"]) / scale))
+    capacity = len(p["rules"]) - p.get("skip", 1) - 1
+    return dict(ys=ys, spacing=spacing, scale=scale, pw=pw, capacity=capacity)
 
 
 def font_paths(name):
@@ -326,6 +359,14 @@ class Handwriter:
         self.items = []
         self.warnings = []
         self.page_dir = "ltr"
+        # the sheet: drawn by the renderer, or a photo of a real empty page (web/papers)
+        self.paper = available_papers().get(o.get("paper") or "drawn")
+        self.pw, self.right_limit, self.capacity = PW, RIGHT_LIMIT, CAPACITY
+        if self.paper:
+            self.paper_geo = paper_geometry(self.paper)
+            self.pw = self.paper_geo["pw"]
+            self.right_limit = self.pw - 85
+            self.capacity = max(1, min(CAPACITY, self.paper_geo["capacity"]))
 
     def _set_size(self, size):
         self.size = size
@@ -502,7 +543,7 @@ class Handwriter:
         width = pen
         # the label sits at the margin; the text starts at text_x (both measured from the binding side)
         if rtl_page:
-            line_left = PW - text_x - width
+            line_left = self.pw - text_x - width
         else:
             line_left = text_x if label else start_x
         for off, dy, (mask, ox, oy), inten in pieces:
@@ -524,7 +565,7 @@ class Handwriter:
                     lp.append((lw, word_dy + R.gauss(0, 1.5 * (0.3 + MESS)), g))
                 lw += self._advance(prev, ch, self.fonts_base[fi_word]) * R.uniform(0.95, 1.07)
                 prev = ch
-            lx = (PW - start_x - lw) if rtl_page else start_x
+            lx = (self.pw - start_x - lw) if rtl_page else start_x
             for off, dy, (mask, ox, oy) in lp:
                 self._stamp(ink, mask, lx + off - ox, baseline + dy - oy, R.uniform(0.85, 1.0))
             self.max_pen = max(self.max_pen, lx + lw)
@@ -544,7 +585,7 @@ class Handwriter:
             cur, cur_w = [], 0.0
             for w in ln.split():
                 ww = self._measure(w)
-                if cur and cur_w + space + ww > (RIGHT_LIMIT - text_x) + self.Rl.uniform(-30, 25):
+                if cur and cur_w + space + ww > (self.right_limit - text_x) + self.Rl.uniform(-30, 25):
                     out.append(dict(words=cur, start_x=LABEL_X if (first and label) else text_x,
                                     text_x=text_x, label=label if first else None, dir=d))
                     first = False; cur, cur_w = [w], ww
@@ -592,7 +633,7 @@ class Handwriter:
             if rows and ls[0] is not None:
                 rows.extend([None] * self.gap)
             for ln in ls:
-                if len(rows) >= CAPACITY:
+                if len(rows) >= self.capacity:
                     while rows and rows[-1] is None:
                         rows.pop()
                     pages.append(rows); rows = []
@@ -611,7 +652,7 @@ class Handwriter:
 
     def _fits(self, size):
         self._set_size(size)
-        return all(len(p) <= CAPACITY for p in self._paginate(self._wrap_all()))
+        return all(len(p) <= self.capacity for p in self._paginate(self._wrap_all()))
 
     def _rows_at(self, size):
         self._set_size(size)
@@ -630,7 +671,7 @@ class Handwriter:
                 else:
                     hi = mid
             # a single short note keeps its size; a multi-page request is meant to be filled
-            return best if (n >= 2 or self._rows_at(best) >= 0.6 * n * CAPACITY) else user
+            return best if (n >= 2 or self._rows_at(best) >= 0.6 * n * self.capacity) else user
         lo, hi, best = SIZE_MIN, user, None
         for _ in range(8):
             mid = (lo + hi) / 2
@@ -643,7 +684,7 @@ class Handwriter:
     def _fit_layout(self):
         """Pick the letter size, and when needed the spacing between answers, so the requested
         number of pages comes out full. Returns the pages, or None when nothing fits."""
-        n, cap, user_gap = self.n_pages, self.n_pages * CAPACITY, self.gap
+        n, cap, user_gap = self.n_pages, self.n_pages * self.capacity, self.gap
         size = None
         for g in range(user_gap, -1, -1):               # too long? first drop the empty lines between answers
             self.gap = g
@@ -698,7 +739,7 @@ class Handwriter:
             else:
                 self._set_size(self.size_user)
                 pages = self._paginate(self._wrap_all())
-            if pages is None or any(len(p) > CAPACITY for p in pages):
+            if pages is None or any(len(p) > self.capacity for p in pages):
                 pages = self._greedy(self._wrap_all())
                 self.warnings.append(f"The text needs {len(pages)} pages even at the smallest letters, "
                                      f"so {len(pages)} pages were written instead of {self.n_pages}.")
@@ -712,6 +753,8 @@ class Handwriter:
         ps = self.seed + 1000 * page_idx
         report = progress or (lambda f, m: None)
         rtl = self.page_dir == "rtl"
+        if self.paper:
+            return self._render_on_photo(rows, ps, report)
         margin_x = PW - MARGIN_X if rtl else MARGIN_X
 
         # ---- paper
@@ -840,6 +883,80 @@ class Handwriter:
         report(1.0, "photo taken")
         return photo
 
+    def _ink_alpha(self, rows, ps):
+        """Write the rows on an empty page (page pixels) and return (ink alpha, last row used)."""
+        R, MESS = self.R, self.mess
+        ink = np.zeros((PH, PW), np.float32)
+        self.max_pen = 0.0
+        self.min_pen = PW
+        row = FIRST_ROW
+        for ln in rows:
+            if ln is not None:
+                self._write_line(ink, ln["words"], ln["start_x"], ln["text_x"], row, ln["label"], ln.get("dir", "ltr"))
+            row += 1
+        pressure = 0.62 + 0.38 * smooth_noise(PH, PW, 26, 3, ps + 50)
+        streak = 0.86 + 0.14 * smooth_noise(PH, PW, 3, 2, ps + 51)
+        alpha = np.clip(ink * pressure * streak, 0, 1)
+        alpha = np.asarray(Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.45)), np.float32) / 255
+        alpha = np.clip(alpha * 1.12, 0, 1)
+        spk = Image.new("L", (PW, PH), 0); sd = ImageDraw.Draw(spk)
+        for _ in range(int(6 + 14 * MESS)):
+            x, y = R.uniform(MARGIN_X, self.pw - 60), R.uniform(RULES[1], RULES[FIRST_ROW + self.capacity])
+            r = R.uniform(0.5, 1.4)
+            sd.ellipse([x - r, y - r, x + r, y + r], fill=R.randint(50, 160))
+        alpha = np.clip(alpha + np.asarray(spk, np.float32) / 255 * 0.7, 0, 1)
+        return alpha, row
+
+    def _render_on_photo(self, rows, ps, report):
+        """Write on a photographed empty page: the ink is drawn on a flat page, then bent onto the photo's
+        own ruled lines (each page line lands on a photo line), and darkens the paper the way ink would,
+        so the photo's light and shadows fall on the writing too."""
+        p, geo = self.paper, self.paper_geo
+        rtl = self.page_dir == "rtl"
+        report(0.05, "paper ready")
+        alpha, last_row = self._ink_alpha(rows, ps)
+        report(0.75, "ink dried")
+        img = Image.open(os.path.join(PAPER_DIR, p["file"])).convert("RGB")
+        W, H = img.size
+        ys, spacing, skip = geo["ys"], geo["spacing"], p.get("skip", 1)
+        K = ys.shape[0]
+        # for every photo pixel: fractional photo-line index v (extrapolated past the first and last line)
+        yy = np.arange(H, dtype=np.float32)
+        V = np.empty((H, W), np.float32)
+        ks = np.arange(K, dtype=np.float32)
+        for x in range(W):
+            col = ys[:, x]
+            v = np.interp(yy, col, ks)
+            top, bot = yy < col[0], yy > col[-1]
+            v[top] = (yy[top] - col[0]) / max(1.0, col[1] - col[0])
+            v[bot] = K - 1 + (yy[bot] - col[-1]) / max(1.0, col[-1] - col[-2])
+            V[:, x] = v
+        # horizontal scale per line, from that line's spacing in the middle of the page
+        row_scale = np.interp(V, np.arange(K - 1) + 0.5, spacing / LINE_GAP)
+        X = np.arange(W, dtype=np.float32)[None, :]
+        U = (X - p["x_start"]) / row_scale      # an Arabic page is right-aligned in page space already
+        PY = LINE0 + LINE_GAP * (V - skip + FIRST_ROW)
+        a = sample_bilinear(alpha, U, PY)
+        a = np.asarray(Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.4)),
+                       np.float32) / 255
+        pool = smooth_noise(H, W, 60, 2, ps + 52)
+        ink_col = np.clip(self.ink_rgb[None, None, :] * (0.78 + 0.4 * pool[..., None]), 0, 1)
+        photo = np.asarray(img, np.float32) / 255
+        out = photo * (1 - a[..., None] * (1 - ink_col))
+        out += np.random.default_rng(ps + 80).standard_normal(out.shape).astype(np.float32) * 0.008 * a[..., None]
+        res = Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8))
+        if self.crop == "auto" and len(self.pages or [rows]) == 1 and last_row < 14:
+            k = min(K - 1, last_row - FIRST_ROW + skip + 2)
+            bottom = int(min(H, max(520, ys[k].max() + 20)))
+            right = int(min(W, max(1000, p["x_start"] + (self.max_pen + 380) * geo["scale"])))
+            if rtl:
+                left = int(max(0, min(W - 1000, p["x_start"] + (self.min_pen - 380) * geo["scale"])))
+                res = res.crop((left, 0, W, bottom))
+            else:
+                res = res.crop((0, 0, right, bottom))
+        report(1.0, "photo taken")
+        return res
+
     def iter_pages(self, progress=None):
         """Yield (page_index, image) for every page; progress(fraction, message) covers the whole job."""
         if self.pages is None:
@@ -853,6 +970,19 @@ class Handwriter:
 
     def render_all(self, progress=None):
         return [img for _, img in self.iter_pages(progress)]
+
+
+def sample_bilinear(a, x, y):
+    """a sampled at float coordinates (x, y), zero outside."""
+    h, w = a.shape
+    x0 = np.floor(x).astype(np.int32); y0 = np.floor(y).astype(np.int32)
+    fx = (x - x0).astype(np.float32); fy = (y - y0).astype(np.float32)
+    out = np.zeros(x.shape, np.float32)
+    for dx, dy, wt in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
+        xi, yi = x0 + dx, y0 + dy
+        ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+        out[ok] += a[yi[ok], xi[ok]] * wt[ok]
+    return out
 
 
 def save_image(img, path):
