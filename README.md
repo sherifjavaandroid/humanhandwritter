@@ -41,7 +41,23 @@ The **Paper** picker offers the drawn notebook (default) or photos of real empty
 writing is bent onto the photo's own ruled lines and darkens the paper the way ink would, so the photo's light and
 shadows fall on it. A photo page holds fewer lines than the drawn one (about 27-29), so long texts need more pages.
 
-To add your own photo of an empty ruled page (lines straight-ish, whole page in view):
+### Your own paper (web app)
+
+The **Your own paper** card takes a photo of the viewer's own empty lined paper (camera or gallery on a phone). The
+server finds its ruled lines and shows them on the photo (green: written on; orange: the top line, left empty). Then
+choose where to write:
+
+- **Whole page**: one page. A photo of an open notebook, whose lines stop in the middle, is taken as two pages.
+- **Left page** / **Right page**: only that half of the photo.
+- **Both pages**: the left page first, then the right; an Arabic page starts on the right page.
+- **Drag on the photo** to mark exactly where to write; writing starts on the first line inside the box.
+
+The turn buttons fix a photo taken sideways. Photos are kept in `uploads/` for 24 hours after their last use. The
+whole photo is returned, without the close-up crop used for short notes on the built-in papers.
+
+### Adding a built-in paper
+
+To add a photo of an empty ruled page to the picker for everyone (lines straight-ish, whole page in view):
 
 ```
 python add_paper.py photo.jpg --name "My notebook" --rotate cw --debug
@@ -94,6 +110,7 @@ checking before generating. The local/server page reads with Tesseract.js on the
 - `handwriting.py` - the renderer (letters, paper, coil, camera)
 - `make_handwriting.py` - command-line wrapper
 - `add_paper.py` - turns a photo of an empty ruled page into a paper choice
+- `paper.py` - finds the ruled lines in a paper photo (built-in papers and uploads)
 - `web/papers/` - the paper photos and their measured lines
 - `fonts/` - handwriting fonts (Google Fonts, open licences)
 - `sample_text.txt` - the sample loaded into the editor

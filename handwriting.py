@@ -125,17 +125,59 @@ def available_papers():
     return _papers
 
 
-def paper_geometry(p):
-    """Rule positions of a paper photo for every image column, plus the page width and line count it offers."""
-    W = p["width"]
-    xs = np.arange(W, dtype=np.float32)
-    ys = np.array([np.interp(xs, p["sample_x"], r) for r in p["rules"]], np.float32)   # (K, W)
-    mid = int((p["x_start"] + p["x_end"]) / 2)
-    spacing = np.diff(ys[:, mid])                                                       # (K-1,)
+AREAS = ("whole", "left", "right", "both")   # where on an uploaded photo to write
+
+
+def area_boxes(area, W, H):
+    """Boxes (x0, y0, x1, y1) for a preset area of a W x H photo; "both" is the two pages of an open notebook."""
+    half = W / 2
+    return {"whole": [(0, 0, W, H)], "left": [(0, 0, half, H)], "right": [(half, 0, W, H)],
+            "both": [(0, 0, half, H), (half, 0, W, H)]}[area]
+
+
+def section_geometry(ys, x_start, x_end, skip, tail, box):
+    """One area of a photo to write in: its rule positions for every image column (K, W) and what it offers."""
+    mid = int(min(ys.shape[1] - 1, max(0, (x_start + x_end) / 2)))
+    spacing = np.maximum(np.diff(ys[:, mid]), 4.0)                                      # (K-1,)
     scale = float(np.median(spacing)) / LINE_GAP                                        # photo px per page px
-    pw = int(min(PW, (p["x_end"] - p["x_start"]) / scale))
-    capacity = len(p["rules"]) - p.get("skip", 1) - 1
-    return dict(ys=ys, spacing=spacing, scale=scale, pw=pw, capacity=capacity)
+    return dict(ys=ys, spacing=spacing, scale=scale, x_start=float(x_start), skip=skip, box=box,
+                pw=int(min(PW, (x_end - x_start) / scale)), capacity=max(1, min(CAPACITY, ys.shape[0] - skip - tail)))
+
+
+def builtin_sections(p):
+    """The single writing area of a built-in paper photo (web/papers)."""
+    W, H = p["width"], p["height"]
+    xs = np.arange(W, dtype=np.float32)
+    ys = np.array([np.interp(xs, p["sample_x"], r) for r in p["rules"]], np.float32)
+    return [section_geometry(ys, p["x_start"], p["x_end"], p.get("skip", 1), 1, (0, 0, W, H))]
+
+
+def photo_sections(path, area="whole", box=None):
+    """Writing areas of an uploaded photo: a preset area, or one box (x0, y0, x1, y1) drawn by the user.
+    Raises ValueError when an area has no ruled lines that can be found."""
+    from paper import detect_rules, rules_over
+    img = Image.open(path)
+    W, H = img.size
+    gray = np.asarray(img.convert("L"))
+    boxes = [tuple(box)] if box else area_boxes(area, W, H)
+    need = 3 if box else 5
+    if area == "whole" and not box:
+        rules, x0, x1, gap = detect_rules(gray, boxes[0])
+        if len(rules) < need or (x1 - x0) < 0.6 * W:        # lines stop halfway: an open notebook, two pages
+            halves = [detect_rules(gray, hb) for hb in area_boxes("both", W, H)]
+            if all(len(h[0]) >= need for h in halves):
+                area, boxes = "both", area_boxes("both", W, H)
+    secs = []
+    for i, b in enumerate(boxes):
+        rules, x0, x1, gap = detect_rules(gray, b)
+        if len(rules) < need:
+            where = "the marked area" if box else ("the " + ("left" if i == 0 else "right") + " page" if area == "both"
+                                                  else {"whole": "the photo", "left": "the left half", "right": "the right half"}[area])
+            raise ValueError(f"No ruled lines were found in {where}. Use a sharp, evenly lit photo of lined paper, "
+                             "turn it so the lines run across, or mark the lined area by dragging on the photo.")
+        # a preset area leaves the top line empty, like the built-in papers; a drawn box is written from its first line
+        secs.append(section_geometry(rules_over(rules, W), x0, x1, 0 if box else 1, 0, b))
+    return secs
 
 
 def font_paths(name):
@@ -359,14 +401,22 @@ class Handwriter:
         self.items = []
         self.warnings = []
         self.page_dir = "ltr"
-        # the sheet: drawn by the renderer, or a photo of a real empty page (web/papers)
-        self.paper = available_papers().get(o.get("paper") or "drawn")
+        # the sheet: drawn by the renderer, a built-in photo of an empty page (web/papers), or the user's own photo
+        # given as {"file": path, "area": whole|left|right|both, "box": [x0, y0, x1, y1] or None}
+        paper = o.get("paper") or "drawn"
+        self.paper_file, self.sections = None, []
+        if isinstance(paper, dict):
+            self.paper_file = paper["file"]
+            self.sections = photo_sections(paper["file"], paper.get("area", "whole"), paper.get("box"))
+        elif paper in available_papers():
+            self.paper_file = os.path.join(PAPER_DIR, available_papers()[paper]["file"])
+            self.sections = builtin_sections(available_papers()[paper])
+        self.paper = bool(self.sections)
         self.pw, self.right_limit, self.capacity = PW, RIGHT_LIMIT, CAPACITY
-        if self.paper:
-            self.paper_geo = paper_geometry(self.paper)
-            self.pw = self.paper_geo["pw"]
+        if self.sections:
+            self.pw = min(sc["pw"] for sc in self.sections)       # every area gets lines it can hold
             self.right_limit = self.pw - 85
-            self.capacity = max(1, min(CAPACITY, self.paper_geo["capacity"]))
+            self.capacity = sum(sc["capacity"] for sc in self.sections)
 
     def _set_size(self, size):
         self.size = size
@@ -883,7 +933,7 @@ class Handwriter:
         report(1.0, "photo taken")
         return photo
 
-    def _ink_alpha(self, rows, ps):
+    def _ink_alpha(self, rows, ps, capacity):
         """Write the rows on an empty page (page pixels) and return (ink alpha, last row used)."""
         R, MESS = self.R, self.mess
         ink = np.zeros((PH, PW), np.float32)
@@ -901,7 +951,7 @@ class Handwriter:
         alpha = np.clip(alpha * 1.12, 0, 1)
         spk = Image.new("L", (PW, PH), 0); sd = ImageDraw.Draw(spk)
         for _ in range(int(6 + 14 * MESS)):
-            x, y = R.uniform(MARGIN_X, self.pw - 60), R.uniform(RULES[1], RULES[FIRST_ROW + self.capacity])
+            x, y = R.uniform(MARGIN_X, self.pw - 60), R.uniform(RULES[1], RULES[FIRST_ROW + capacity])
             r = R.uniform(0.5, 1.4)
             sd.ellipse([x - r, y - r, x + r, y + r], fill=R.randint(50, 160))
         alpha = np.clip(alpha + np.asarray(spk, np.float32) / 255 * 0.7, 0, 1)
@@ -910,34 +960,27 @@ class Handwriter:
     def _render_on_photo(self, rows, ps, report):
         """Write on a photographed empty page: the ink is drawn on a flat page, then bent onto the photo's
         own ruled lines (each page line lands on a photo line), and darkens the paper the way ink would,
-        so the photo's light and shadows fall on the writing too."""
-        p, geo = self.paper, self.paper_geo
+        so the photo's light and shadows fall on the writing too. With several areas (the two pages of an
+        open notebook) the rows fill them in reading order: left to right, or right to left on an Arabic page."""
         rtl = self.page_dir == "rtl"
-        report(0.05, "paper ready")
-        alpha, last_row = self._ink_alpha(rows, ps)
-        report(0.75, "ink dried")
-        img = Image.open(os.path.join(PAPER_DIR, p["file"])).convert("RGB")
+        img = Image.open(self.paper_file).convert("RGB")
         W, H = img.size
-        ys, spacing, skip = geo["ys"], geo["spacing"], p.get("skip", 1)
-        K = ys.shape[0]
-        # for every photo pixel: fractional photo-line index v (extrapolated past the first and last line)
-        yy = np.arange(H, dtype=np.float32)
-        V = np.empty((H, W), np.float32)
-        ks = np.arange(K, dtype=np.float32)
-        for x in range(W):
-            col = ys[:, x]
-            v = np.interp(yy, col, ks)
-            top, bot = yy < col[0], yy > col[-1]
-            v[top] = (yy[top] - col[0]) / max(1.0, col[1] - col[0])
-            v[bot] = K - 1 + (yy[bot] - col[-1]) / max(1.0, col[-1] - col[-2])
-            V[:, x] = v
-        # horizontal scale per line, from that line's spacing in the middle of the page
-        row_scale = np.interp(V, np.arange(K - 1) + 0.5, spacing / LINE_GAP)
-        X = np.arange(W, dtype=np.float32)[None, :]
-        U = (X - p["x_start"]) / row_scale      # an Arabic page is right-aligned in page space already
-        PY = LINE0 + LINE_GAP * (V - skip + FIRST_ROW)
-        a = sample_bilinear(alpha, U, PY)
-        a = np.asarray(Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.4)),
+        order = sorted(self.sections, key=lambda sc: sc["box"][0], reverse=rtl)
+        A = np.zeros((H, W), np.float32)
+        report(0.05, "paper ready")
+        start, full_pw, last = 0, self.pw, None
+        for n_sec, sec in enumerate(order):
+            part = rows[start:start + sec["capacity"]]
+            start += sec["capacity"]
+            if not part:
+                break
+            self.pw = sec["pw"]                     # an Arabic line ends at this area's own right edge
+            alpha, last_row = self._ink_alpha(part, ps + 7 * n_sec, sec["capacity"])
+            self.pw = full_pw
+            last = (sec, last_row)
+            report(0.1 + 0.7 * (n_sec + 1) / len(order), "ink dried")
+            A = np.maximum(A, self._warp_to_photo(alpha, sec, W, H))
+        a = np.asarray(Image.fromarray((np.clip(A, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.4)),
                        np.float32) / 255
         pool = smooth_noise(H, W, 60, 2, ps + 52)
         ink_col = np.clip(self.ink_rgb[None, None, :] * (0.78 + 0.4 * pool[..., None]), 0, 1)
@@ -945,17 +988,48 @@ class Handwriter:
         out = photo * (1 - a[..., None] * (1 - ink_col))
         out += np.random.default_rng(ps + 80).standard_normal(out.shape).astype(np.float32) * 0.008 * a[..., None]
         res = Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8))
-        if self.crop == "auto" and len(self.pages or [rows]) == 1 and last_row < 14:
-            k = min(K - 1, last_row - FIRST_ROW + skip + 2)
+        own = isinstance(self.o.get("paper"), dict)     # someone's own photo is kept whole: they chose where to write
+        if self.crop == "auto" and not own and len(self.pages or [rows]) == 1 and len(self.sections) == 1 and last and last[1] < 14:
+            sec, last_row = last
+            ys = sec["ys"]
+            k = min(ys.shape[0] - 1, last_row - FIRST_ROW + sec["skip"] + 2)
             bottom = int(min(H, max(520, ys[k].max() + 20)))
-            right = int(min(W, max(1000, p["x_start"] + (self.max_pen + 380) * geo["scale"])))
             if rtl:
-                left = int(max(0, min(W - 1000, p["x_start"] + (self.min_pen - 380) * geo["scale"])))
+                left = int(max(0, min(W - 1000, sec["x_start"] + (self.min_pen - 380) * sec["scale"])))
                 res = res.crop((left, 0, W, bottom))
             else:
+                right = int(min(W, max(1000, sec["x_start"] + (self.max_pen + 380) * sec["scale"])))
                 res = res.crop((0, 0, right, bottom))
         report(1.0, "photo taken")
         return res
+
+    @staticmethod
+    def _warp_to_photo(alpha, sec, W, H):
+        """Ink alpha from page pixels onto the photo, inside the area's box (a little taller, for letters that
+        rise above the first line or hang below the last)."""
+        ys, spacing, skip = sec["ys"], sec["spacing"], sec["skip"]
+        K = ys.shape[0]
+        gap = float(np.median(spacing))
+        bx0, by0, bx1, by1 = sec["box"]
+        x0, x1 = int(max(0, bx0)), int(min(W, bx1))
+        y0, y1 = int(max(0, by0 - 1.5 * gap)), int(min(H, by1 + gap))
+        yy = np.arange(y0, y1, dtype=np.float32)
+        V = np.empty((y1 - y0, x1 - x0), np.float32)
+        ks = np.arange(K, dtype=np.float32)
+        for j, x in enumerate(range(x0, x1)):      # fractional line index of every pixel, extrapolated past the ends
+            col = ys[:, x]
+            v = np.interp(yy, col, ks)
+            top, bot = yy < col[0], yy > col[-1]
+            v[top] = (yy[top] - col[0]) / max(1.0, col[1] - col[0])
+            v[bot] = K - 1 + (yy[bot] - col[-1]) / max(1.0, col[-1] - col[-2])
+            V[:, j] = v
+        row_scale = np.interp(V, np.arange(K - 1) + 0.5, spacing / LINE_GAP)
+        X = np.arange(x0, x1, dtype=np.float32)[None, :]
+        U = (X - sec["x_start"]) / row_scale
+        PY = LINE0 + LINE_GAP * (V - skip + FIRST_ROW)
+        out = np.zeros((H, W), np.float32)
+        out[y0:y1, x0:x1] = sample_bilinear(alpha, U, PY)
+        return out
 
     def iter_pages(self, progress=None):
         """Yield (page_index, image) for every page; progress(fraction, message) covers the whole job."""

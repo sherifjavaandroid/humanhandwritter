@@ -7,16 +7,52 @@ Uses only the Python standard library plus Pillow/numpy (already needed by handw
 """
 import os, io, sys, json, time, uuid, queue, zipfile, argparse, threading, webbrowser, mimetypes
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+import re, shutil
+from urllib.parse import urlparse, parse_qs
 
-from handwriting import (Handwriter, DEFAULTS, CAPACITY, available_fonts, available_arabic_fonts, available_papers,
-                         paper_geometry, save_image)
+from handwriting import (Handwriter, DEFAULTS, CAPACITY, AREAS, available_fonts, available_arabic_fonts, available_papers,
+                         builtin_sections, photo_sections, save_image)
+from paper import prepare_upload
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 OUT_DIR = os.path.join(HERE, "output")
 SAMPLE = os.path.join(HERE, "sample_text.txt")
+UPLOAD_DIR = os.path.join(HERE, "uploads")   # people's own paper photos
 MAX_TEXT = 40000
+MAX_UPLOAD = 20 * 1024 * 1024
+UPLOAD_TTL = 24 * 3600
+ROTATIONS = ("none", "cw", "180", "ccw")
+UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def upload_dir(pid):
+    return os.path.join(UPLOAD_DIR, pid) if UPLOAD_ID.match(pid or "") else None
+
+
+def paper_spec(body):
+    """The "paper" of a request: drawn, a built-in photo id, or the user's own photo with the area to write in."""
+    paper = str(body.get("paper", "drawn"))
+    if paper.startswith("upload:"):
+        d = upload_dir(paper[7:])
+        if not d or not os.path.exists(os.path.join(d, "photo.jpg")):
+            raise ValueError("that paper photo has expired; add it again")
+        area = body.get("paper_area", "whole")
+        if area not in AREAS:
+            raise ValueError("unknown paper area")
+        box = body.get("paper_box")
+        if box is not None:
+            try:
+                box = [float(v) for v in box]
+            except (TypeError, ValueError):
+                raise ValueError("the marked area is not valid")
+            if len(box) != 4 or box[2] - box[0] < 120 or box[3] - box[1] < 120:
+                raise ValueError("the marked area is too small; drag a bigger box over the lined part")
+        os.utime(d)    # keep a photo that is in use
+        return dict(file=os.path.join(d, "photo.jpg"), area=area, box=box)
+    if paper != "drawn" and paper not in available_papers():
+        raise ValueError("unknown paper")
+    return paper
 MAX_PAGES = 20
 
 JOBS = {}
@@ -52,9 +88,7 @@ def clean_opts(body):
     ink = str(body.get("ink", DEFAULTS["ink"]))
     if len(ink) != 7 or ink[0] != "#" or any(c not in "0123456789abcdefABCDEF" for c in ink[1:]):
         raise ValueError("ink colour must look like #1e349e")
-    paper = str(body.get("paper", "drawn"))
-    if paper != "drawn" and paper not in available_papers():
-        raise ValueError("unknown paper")
+    paper = paper_spec(body)
     fmt = body.get("format", "jpg")
     if fmt not in ("jpg", "png"):
         raise ValueError("format must be jpg or png")
@@ -80,6 +114,10 @@ def janitor():
                 JOBS.pop(j, None)
         for j in old:
             shutil.rmtree(os.path.join(OUT_DIR, j), ignore_errors=True)
+        for name in os.listdir(UPLOAD_DIR):
+            p = os.path.join(UPLOAD_DIR, name)
+            if os.path.isdir(p) and now - os.path.getmtime(p) > UPLOAD_TTL:
+                shutil.rmtree(p, ignore_errors=True)
         for name in os.listdir(OUT_DIR):
             p = os.path.join(OUT_DIR, name)
             if os.path.isdir(p) and name not in JOBS and now - os.path.getmtime(p) > JOB_TTL:
@@ -183,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"fonts": available_fonts(), "arabic_fonts": available_arabic_fonts(), "defaults": DEFAULTS,
                                    "sample_text": sample, "capacity": CAPACITY, "max_pages": MAX_PAGES,
                                    "papers": [dict(id=p["id"], name=p["name"], file=p["file"],
-                                                   lines=min(CAPACITY, paper_geometry(p)["capacity"]))
+                                                   lines=builtin_sections(p)[0]["capacity"])
                                               for p in available_papers().values()]})
         if path.startswith("/api/jobs/"):
             job = JOBS.get(path.rsplit("/", 1)[1])
@@ -206,6 +244,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="handwritten_pages_{job_id[:8]}.zip"')
             self.end_headers()
             return self.wfile.write(data)
+        if path.startswith("/uploads/"):
+            parts = path.split("/")
+            d = upload_dir(parts[2]) if len(parts) == 4 and parts[3] == "photo.jpg" else None
+            return self.send_file(os.path.join(d, "photo.jpg")) if d else self.send_json({"error": "not found"}, 404)
+        if path.startswith("/api/paper/") and path.endswith("/lines"):
+            return self.paper_lines(path.split("/")[3], parse_qs(urlparse(self.path).query))
         if path.startswith("/output/"):
             full = self.safe_output_path(path[len("/output/"):])
             if not full:
@@ -217,8 +261,71 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(full)
         return self.send_json({"error": "not found"}, 404)
 
+    # ---- the user's own paper photos
+    def paper_info(self, pid, rot):
+        from PIL import Image
+        with Image.open(os.path.join(UPLOAD_DIR, pid, "photo.jpg")) as im:
+            w, h = im.size
+        return {"id": pid, "url": f"/uploads/{pid}/photo.jpg?r={rot}", "width": w, "height": h, "rotate": rot}
+
+    def upload_paper(self, query):
+        """POST /api/paper (body: the image) stores a new photo; POST /api/paper?id=..&rotate=cw turns a stored one."""
+        rot = query.get("rotate", ["auto"])[0]
+        if rot not in ROTATIONS + ("auto",):
+            return self.send_json({"error": "rotate must be auto, none, cw, ccw or 180"}, 400)
+        pid = query.get("id", [None])[0]
+        if pid is not None:
+            d = upload_dir(pid)
+            if not d or not os.path.exists(os.path.join(d, "original")):
+                return self.send_json({"error": "that paper photo has expired; add it again"}, 404)
+            with open(os.path.join(d, "original"), "rb") as fh:
+                data = fh.read()
+        else:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                return self.send_json({"error": "no photo was sent"}, 400)
+            if length > MAX_UPLOAD:
+                return self.send_json({"error": "the photo is too large (max 20 MB)"}, 413)
+            data = self.rfile.read(length)
+            pid = uuid.uuid4().hex
+            d = os.path.join(UPLOAD_DIR, pid)
+        try:
+            img, used = prepare_upload(data, rot)
+        except Exception:
+            return self.send_json({"error": "that file could not be read as a photo (use JPG or PNG)"}, 400)
+        os.makedirs(d, exist_ok=True)
+        if not os.path.exists(os.path.join(d, "original")):
+            with open(os.path.join(d, "original"), "wb") as fh:
+                fh.write(data)
+        img.save(os.path.join(d, "photo.jpg"), quality=90, subsampling=0)
+        return self.send_json(self.paper_info(pid, used))
+
+    def paper_lines(self, pid, query):
+        """GET /api/paper/<id>/lines?area=both or &box=x0,y0,x1,y1: the ruled lines that were found, for the preview."""
+        d = upload_dir(pid)
+        if not d or not os.path.exists(os.path.join(d, "photo.jpg")):
+            return self.send_json({"error": "that paper photo has expired; add it again"}, 404)
+        area = query.get("area", ["whole"])[0]
+        box = query.get("box", [None])[0]
+        try:
+            box = [float(v) for v in box.split(",")] if box else None
+            if area not in AREAS or (box is not None and len(box) != 4):
+                raise ValueError("bad area")
+            secs = photo_sections(os.path.join(d, "photo.jpg"), area, box)
+        except ValueError as e:
+            return self.send_json({"error": str(e)})
+        out = []
+        for sc in secs:
+            x0, x1 = int(max(sc["box"][0], sc["x_start"])), int(min(sc["box"][2], sc["x_start"] + sc["pw"] * sc["scale"]))
+            xs = list(range(x0, x1, 24)) + [x1 - 1]
+            out.append({"lines": [[[x, round(float(r[x]), 1)] for x in xs] for r in sc["ys"]],
+                        "skip": sc["skip"], "capacity": sc["capacity"]})
+        return self.send_json({"sections": out, "lines": sum(s["capacity"] for s in out)})
+
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/paper":
+            return self.upload_paper(parse_qs(urlparse(self.path).query))
         if path != "/api/generate":
             return self.send_json({"error": "not found"}, 404)
         try:
@@ -244,6 +351,7 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
     os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=janitor, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
